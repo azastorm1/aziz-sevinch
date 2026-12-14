@@ -4,7 +4,9 @@
   const CFG = window.SITE_CONFIG || {};
   const SALT = "aziz-sevinch";
   const ITERATIONS = 150000;
-  const PEOPLE = { "Азиз": "добавил", "Севинч": "добавила" };
+  const COUPLE = CFG.couple || {};
+  const ADDED = { "Азиз": "добавил", "Севинч": "добавила" };
+  const BUCKET = "photos";
   const $ = (id) => document.getElementById(id);
 
   /* ---------- helpers ---------- */
@@ -20,6 +22,20 @@
     }
     for (const kid of kids.flat()) if (kid != null && kid !== false) el.append(kid);
     return el;
+  }
+
+  const ICONS = {
+    heart: '<path d="M12 20.5s-7.6-4.7-9.4-9.3C1.4 7.9 3.6 4.5 7 4.5c2 0 3.6 1.1 5 3 1.4-1.9 3-3 5-3 3.4 0 5.6 3.4 4.4 6.7-1.8 4.6-9.4 9.3-9.4 9.3z"/>',
+    comment: '<path d="M20.5 12a8.5 8.5 0 0 1-12.4 7.6L3.5 20.5l1-4.4A8.5 8.5 0 1 1 20.5 12z"/>',
+    note: '<path d="M9 18V5l11-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="17" cy="16" r="3"/>',
+    close: '<path d="M6 6l12 12M18 6L6 18"/>',
+  };
+  function icon(name) {
+    const s = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    s.setAttribute("viewBox", "0 0 24 24");
+    s.setAttribute("aria-hidden", "true");
+    s.innerHTML = ICONS[name];
+    return s;
   }
 
   const enc = new TextEncoder();
@@ -61,6 +77,18 @@
   const MONTHS_GEN = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"];
   const dayLabel = (d) => `${d.getDate()} ${MONTHS_GEN[d.getMonth()]} ${d.getFullYear()}`;
 
+  function ago(iso) {
+    const d = new Date(iso);
+    const s = (Date.now() - d.getTime()) / 1000;
+    if (s < 60) return "только что";
+    if (s < 3600) return `${Math.floor(s / 60)} мин назад`;
+    const now = new Date();
+    const today = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    if (d.getTime() >= today) return `${Math.floor(s / 3600)} ч назад`;
+    if (d.getTime() >= today - 86400000) return "вчера";
+    return `${d.getDate()} ${MONTHS_GEN[d.getMonth()]}` + (d.getFullYear() !== now.getFullYear() ? ` ${d.getFullYear()}` : "");
+  }
+
   let toastTimer;
   function toast(msg, ms = 2600) {
     const t = $("toast");
@@ -75,171 +103,75 @@
     set: (k, v) => { try { localStorage.setItem(k, v); } catch {} },
     del: (k) => { try { localStorage.removeItem(k); } catch {} },
   };
+  const ss = {
+    get: (k) => { try { return sessionStorage.getItem(k); } catch { return null; } },
+    set: (k, v) => { try { sessionStorage.setItem(k, v); } catch {} },
+    del: (k) => { try { sessionStorage.removeItem(k); } catch {} },
+  };
 
-  /* ---------- storage: Supabase or this browser (demo) ---------- */
+  /* ---------- Supabase ---------- */
 
-  function supaStore() {
-    const sb = window.supabase.createClient(CFG.supabaseUrl, CFG.supabaseKey, {
+  const configured = !!(CFG.supabaseUrl && CFG.supabaseKey && window.supabase);
+  const sb = configured
+    ? window.supabase.createClient(CFG.supabaseUrl, CFG.supabaseKey, {
       auth: { persistSession: true, autoRefreshToken: true, storageKey: "as-auth" },
-    });
-    const BUCKET = "photos";
-    const TTL = 7 * 86400; // секунд
-    let cache = {};
-    try { cache = JSON.parse(ls.get("as-urls") || "{}") || {}; } catch {}
-    const saveCache = () => {
-      const now = Date.now();
-      for (const k of Object.keys(cache)) if (cache[k].exp < now) delete cache[k];
-      ls.set("as-urls", JSON.stringify(cache));
-    };
+    })
+    : null;
+  const check = ({ error }) => { if (error) throw error; };
+  const coupleName = (email) => Object.keys(COUPLE).find((n) => COUPLE[n] === email) || "";
 
-    // Ссылки на фото подписаны и живут неделю; храним их, чтобы браузер брал фото из кэша.
-    async function sign(paths) {
-      const now = Date.now();
-      const need = paths.filter((p) => !(cache[p] && cache[p].exp > now + 3600e3));
-      if (need.length) {
-        const { data, error } = await sb.storage.from(BUCKET).createSignedUrls(need, TTL);
-        if (error) throw error;
-        for (const r of data) if (r.signedUrl) cache[r.path] = { url: r.signedUrl, exp: now + TTL * 1000 };
-        saveCache();
-      }
-      return paths.map((p) => (cache[p] ? cache[p].url : ""));
+  async function currentSession() {
+    const { data } = await sb.auth.getSession();
+    return (data && data.session) || null;
+  }
+
+  // Фото лежат в закрытом хранилище и открываются по ссылкам, которые живут неделю.
+  // Ссылки запоминаются, чтобы браузер брал уже скачанные фото из кэша.
+  const TTL = 7 * 86400;
+  let urlCache = {};
+  try { urlCache = JSON.parse(ls.get("as-urls") || "{}") || {}; } catch {}
+  function saveUrlCache() {
+    const now = Date.now();
+    for (const k of Object.keys(urlCache)) if (urlCache[k].exp < now) delete urlCache[k];
+    ls.set("as-urls", JSON.stringify(urlCache));
+  }
+  async function sign(paths) {
+    const now = Date.now();
+    const need = paths.filter((p) => !(urlCache[p] && urlCache[p].exp > now + 3600e3));
+    if (need.length) {
+      const { data, error } = await sb.storage.from(BUCKET).createSignedUrls(need, TTL);
+      if (error) throw error;
+      for (const r of data) if (r.signedUrl) urlCache[r.path] = { url: r.signedUrl, exp: now + TTL * 1000 };
+      saveUrlCache();
     }
-
-    const check = ({ error }) => { if (error) throw error; };
-
-    return {
-      shared: true,
-      async hasSession() {
-        const { data } = await sb.auth.getSession();
-        return !!(data && data.session);
-      },
-      async login(password) {
-        check(await sb.auth.signInWithPassword({ email: CFG.loginEmail, password }));
-      },
-      async logout() {
-        await sb.auth.signOut();
-        ls.del("as-urls");
-      },
-      async list() {
-        const { data, error } = await sb.from("photos").select("*").order("created_at", { ascending: false });
-        if (error) throw error;
-        const thumbs = await sign(data.map((r) => r.thumb_path));
-        return data.map((r, i) => ({ ...r, thumbUrl: thumbs[i] }));
-      },
-      async fullUrl(item) {
-        return (await sign([item.full_path]))[0];
-      },
-      async fullBlob(item) {
-        const res = await fetch(await this.fullUrl(item));
-        if (!res.ok) throw new Error("download " + res.status);
-        return res.blob();
-      },
-      async add({ full, thumb, width, height, author }) {
-        const id = crypto.randomUUID();
-        const full_path = `full/${id}.jpg`;
-        const thumb_path = `thumb/${id}.jpg`;
-        const opts = { contentType: "image/jpeg", cacheControl: "31536000" };
-        check(await sb.storage.from(BUCKET).upload(full_path, full, opts));
-        try {
-          check(await sb.storage.from(BUCKET).upload(thumb_path, thumb, opts));
-          const { data, error } = await sb.from("photos")
-            .insert({ id, full_path, thumb_path, width, height, author }).select().single();
-          if (error) throw error;
-          return { ...data, thumbUrl: (await sign([thumb_path]))[0] };
-        } catch (e) {
-          await sb.storage.from(BUCKET).remove([full_path, thumb_path]);
-          throw e;
-        }
-      },
-      async setCaption(item, caption) {
-        check(await sb.from("photos").update({ caption }).eq("id", item.id));
-      },
-      async remove(item) {
-        check(await sb.from("photos").delete().eq("id", item.id));
-        await sb.storage.from(BUCKET).remove([item.full_path, item.thumb_path]);
-        delete cache[item.full_path];
-        delete cache[item.thumb_path];
-        saveCache();
-      },
-      async getSetting(key) {
-        const { data, error } = await sb.from("settings").select("value").eq("key", key).maybeSingle();
-        if (error) throw error;
-        return data ? data.value : null;
-      },
-      async setSetting(key, value) {
-        check(await sb.from("settings").upsert({ key, value, updated_at: new Date().toISOString() }));
-      },
-    };
+    return paths.map((p) => (urlCache[p] ? urlCache[p].url : ""));
   }
 
-  function localStore() {
-    let dbp;
-    const open = () => (dbp ||= new Promise((res, rej) => {
-      const r = indexedDB.open("aziz-sevinch", 1);
-      r.onupgradeneeded = () => {
-        r.result.createObjectStore("photos", { keyPath: "id" });
-        r.result.createObjectStore("settings");
-      };
-      r.onsuccess = () => res(r.result);
-      r.onerror = () => rej(r.error);
-    }));
-    const tx = async (name, mode, fn) => {
-      const db = await open();
-      return new Promise((res, rej) => {
-        const t = db.transaction(name, mode);
-        const req = fn(t.objectStore(name));
-        t.oncomplete = () => res(req ? req.result : undefined);
-        t.onerror = () => rej(t.error);
-        t.onabort = () => rej(t.error);
-      });
-    };
-    const urls = new Map();
-    const url = (key, blob) => {
-      if (!urls.has(key)) urls.set(key, URL.createObjectURL(blob));
-      return urls.get(key);
-    };
-    return {
-      shared: false,
-      async hasSession() { return true; },
-      async login() {},
-      async logout() {},
-      async list() {
-        const all = await tx("photos", "readonly", (s) => s.getAll());
-        all.sort((a, b) => (a.created_at < b.created_at ? 1 : -1));
-        return all.map((r) => ({ ...r, thumbUrl: url(r.id + ":t", r.thumb) }));
-      },
-      async fullUrl(item) { return url(item.id + ":f", item.full); },
-      async fullBlob(item) { return item.full; },
-      async add({ full, thumb, width, height, author }) {
-        const r = { id: crypto.randomUUID(), full, thumb, width, height, author, caption: "", created_at: new Date().toISOString() };
-        await tx("photos", "readwrite", (s) => s.put(r));
-        return { ...r, thumbUrl: url(r.id + ":t", thumb) };
-      },
-      async setCaption(item, caption) {
-        const r = await tx("photos", "readonly", (s) => s.get(item.id));
-        if (r) { r.caption = caption; await tx("photos", "readwrite", (s) => s.put(r)); }
-      },
-      async remove(item) { await tx("photos", "readwrite", (s) => s.delete(item.id)); },
-      async getSetting(key) { return (await tx("settings", "readonly", (s) => s.get(key))) ?? null; },
-      async setSetting(key, value) { await tx("settings", "readwrite", (s) => s.put(value, key)); },
-    };
-  }
+  /* ---------- state ---------- */
 
-  const store = CFG.supabaseUrl && CFG.supabaseKey && window.supabase ? supaStore() : localStore();
+  let me = null; // { id, name, couple }
+  let photos = [];
+  const people = new Map(); // user_id → { name, email }; читать могут только Азиз и Севинч
+  let lastLoad = 0;
+  let appOpen = false;
 
-  /* ---------- quiz ---------- */
+  /* ---------- gate: guests and the couple ---------- */
 
   const QUIZ = CFG.quiz || [];
   const answers = {};
   const YES = ["Верно! ❤️", "Правильно 😍", "Да! 🥰", "Конечно 💞"];
   const NO = ["Неа 🙈", "Подумай ещё 😏", "Мимо 💔", "Не-а, попробуй снова", "Холодно 🥶"];
 
-  const author = () => ls.get("as-author") || "";
-
-  function renderSteps(active) {
+  function gateScreen(quizStep) {
     const steps = $("steps");
+    steps.hidden = quizStep == null;
     steps.textContent = "";
-    QUIZ.forEach((_, i) => steps.append(h("span", { class: i < active ? "done" : i === active ? "on" : "" })));
+    if (quizStep != null) {
+      QUIZ.forEach((_, i) => steps.append(h("span", { class: i < quizStep ? "done" : i === quizStep ? "on" : "" })));
+    }
+    const box = $("gate-body");
+    box.textContent = "";
+    return box;
   }
 
   function setMood(el, text, kind) {
@@ -254,20 +186,84 @@
     card.classList.add("shake");
   }
 
+  function savedGuest() {
+    try { return JSON.parse(ls.get("as-guest") || "null"); } catch { return null; }
+  }
+
+  function showWelcome(note) {
+    const box = gateScreen(null);
+    const saved = savedGuest() || {};
+    const name = h("input", { type: "text", autocomplete: "name", maxLength: 40, placeholder: "Как вас зовут", value: saved.name || "" });
+    const email = h("input", { type: "email", autocomplete: "email", inputMode: "email", maxLength: 254, placeholder: "name@mail.ru", value: saved.email || "" });
+    const mood = h("p", { class: "mood", role: "status" });
+    const btn = h("button", { type: "submit", class: "btn btn-primary btn-wide" }, "Войти в альбом");
+    const form = h("form", { class: "guest-form", novalidate: true },
+      h("label", { class: "field" }, h("span", {}, "Имя"), name),
+      h("label", { class: "field" }, h("span", {}, "Почта"), email),
+      btn);
+    [name, email].forEach((el) => el.addEventListener("input", () => el.classList.remove("bad")));
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const n = name.value.trim().replace(/\s+/g, " ");
+      const m = email.value.trim();
+      const okEmail = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(m);
+      name.classList.toggle("bad", !n);
+      email.classList.toggle("bad", !okEmail);
+      if (!n || !okEmail) {
+        setMood(mood, !n ? "Напишите своё имя" : "Проверьте почту, например name@mail.ru", "no");
+        shake();
+        return;
+      }
+      btn.disabled = true;
+      setMood(mood, "Входим…");
+      try {
+        await guestLogin(n, m);
+        ls.set("as-guest", JSON.stringify({ name: n, email: m }));
+        await enterApp();
+      } catch (err) {
+        console.error(err);
+        btn.disabled = false;
+        setMood(mood, "Не получилось войти. Проверьте интернет и попробуйте ещё раз.", "no");
+      }
+    });
+    box.append(
+      h("h2", {}, "Добро пожаловать в наш альбом"),
+      h("p", { class: "sub" }, "Представьтесь, чтобы ставить лайки и писать комментарии"),
+      form, mood,
+      h("button", { type: "button", class: "link gate-switch", onclick: () => showQuestion(0) }, "Мы Азиз и Севинч →"),
+    );
+    if (note) setMood(mood, note, "no");
+  }
+
+  async function guestLogin(name, email) {
+    let session = await currentSession();
+    if (session && !session.user.is_anonymous) {
+      await sb.auth.signOut();
+      session = null;
+    }
+    if (!session) {
+      const { data, error } = await sb.auth.signInAnonymously();
+      if (error) throw error;
+      session = data.session;
+    }
+    check(await sb.from("people").upsert({
+      user_id: session.user.id, name, email, last_seen: new Date().toISOString(),
+    }));
+  }
+
   function showQuestion(i) {
-    if (i >= QUIZ.length) return showWho();
+    if (i >= QUIZ.length) return afterQuiz();
     const q = QUIZ[i];
-    renderSteps(i);
-    const box = $("question");
-    box.textContent = "";
+    const box = gateScreen(i);
     box.append(h("p", { class: "q-num" }, `Вопрос ${i + 1} из ${QUIZ.length}`), h("h2", {}, q.text));
     const mood = h("p", { class: "mood", role: "status" });
+    const back = h("button", { type: "button", class: "link gate-switch", onclick: () => showWelcome() }, "← Я гость");
 
     if (q.dates) {
       const inputs = q.dates.map((name) => {
         const input = h("input", {
           type: "text", inputMode: "numeric", autocomplete: "off", maxLength: 10,
-          placeholder: "ДД.ММ.ГГГГ", id: "d-" + name, oninput: maskDate,
+          placeholder: "ДД.ММ.ГГГГ", oninput: maskDate,
           onblur: () => { const p = parseDate(input.value); if (p) input.value = p; },
         });
         return { name, input };
@@ -286,7 +282,7 @@
           if (!p) bad = true;
           return p;
         });
-        if (bad) { setMood(mood, "Напишите дату так: 30.12.2000", "no"); shake(); return; }
+        if (bad) { setMood(mood, "Напишите дату так: 31.12.2000", "no"); shake(); return; }
         btn.disabled = true;
         setMood(mood, "Проверяю…");
         const joined = vals.join("|");
@@ -304,7 +300,7 @@
         await wait(800);
         showQuestion(i + 1);
       });
-      box.append(form, mood);
+      box.append(form, mood, back);
       setTimeout(() => inputs[0].input.focus({ preventScroll: true }), 50);
       return;
     }
@@ -333,7 +329,7 @@
       });
       list.append(btn);
     });
-    box.append(list, mood);
+    box.append(list, mood, back);
   }
 
   // Точки в дате ставятся сами, если вводить только цифры: 01022003 → 01.02.2003
@@ -352,49 +348,60 @@
     if (out !== v) el.value = out;
   }
 
-  function showWho() {
-    renderSteps(QUIZ.length);
-    const box = $("question");
-    box.textContent = "";
-    if (author()) return enter();
+  async function afterQuiz() {
+    const session = await currentSession().catch(() => null);
+    const known = session && coupleName(session.user.email);
+    if (known) return enterAsCouple(known);
+    const box = gateScreen(QUIZ.length);
     box.append(
       h("p", { class: "q-num" }, "Все ответы верные"),
       h("h2", {}, "Это точно вы ❤️ А кто сейчас заходит?"),
       h("div", { class: "options two" },
-        Object.keys(PEOPLE).map((name) => h("button", {
-          type: "button", class: "option center",
-          onclick: () => { ls.set("as-author", name); enter(); },
+        Object.keys(COUPLE).map((name) => h("button", {
+          type: "button", class: "option center", onclick: () => enterAsCouple(name),
         }, name))),
     );
   }
 
-  async function password() {
-    return sha(`${SALT}:pw:${QUIZ.map((q) => answers[q.id]).join("|")}`);
-  }
-
-  async function enter() {
-    const box = $("question");
-    box.textContent = "";
+  async function enterAsCouple(name) {
+    const box = gateScreen(QUIZ.length);
     const status = h("p", { class: "mood" }, "Открываю наш альбом…");
-    box.append(h("h2", {}, `Привет, ${author()} ❤️`), status);
+    box.append(h("h2", {}, `Привет, ${name} ❤️`), status);
     try {
-      if (QUIZ.every((q) => answers[q.id])) await store.login(await password());
+      const password = await sha(`${SALT}:pw:${QUIZ.map((q) => answers[q.id]).join("|")}`);
+      const { data, error } = await sb.auth.signInWithPassword({ email: COUPLE[name], password });
+      if (error) throw error;
+      check(await sb.from("people").upsert({
+        user_id: data.user.id, name, email: COUPLE[name], last_seen: new Date().toISOString(),
+      }));
+      ss.set("as-gate", "1");
+      await enterApp();
     } catch (e) {
       console.error(e);
       status.className = "mood no";
-      status.textContent = "Не получилось подключиться к альбому. Проверьте интернет.";
-      box.append(h("button", { type: "button", class: "btn btn-primary btn-wide", onclick: enter }, "Попробовать ещё раз"));
-      return;
+      status.textContent = "Не получилось открыть альбом. Проверьте интернет.";
+      box.append(h("button", { type: "button", class: "btn btn-primary btn-wide", onclick: () => enterAsCouple(name) }, "Попробовать ещё раз"));
     }
-    try { sessionStorage.setItem("as-gate", "1"); } catch {}
+  }
+
+  async function enterApp() {
+    const session = await currentSession();
+    if (!session) return showWelcome();
+    const u = session.user;
+    const name = coupleName(u.email);
+    if (name) {
+      me = { id: u.id, name, couple: true };
+    } else {
+      const { data, error } = await sb.from("people").select("name").eq("user_id", u.id).maybeSingle();
+      if (error) throw error;
+      if (!data) return showWelcome();
+      me = { id: u.id, name: data.name, couple: false };
+      sb.from("people").update({ last_seen: new Date().toISOString() }).eq("user_id", u.id).then(() => {});
+    }
     openApp();
   }
 
   /* ---------- album ---------- */
-
-  let photos = [];
-  let lastLoad = 0;
-  let appOpen = false;
 
   function openApp() {
     appOpen = true;
@@ -402,11 +409,14 @@
     gate.classList.add("leaving");
     setTimeout(() => { gate.hidden = true; }, 650);
     $("app").hidden = false;
-    $("demo-banner").hidden = store.shared;
+    document.body.classList.toggle("is-couple", me.couple);
+    $("add-btn").hidden = !me.couple;
+    $("music-change-2").hidden = !me.couple;
+    $("me-line").textContent = `Вы вошли как ${me.name}`;
     renderTogether();
-    renderWho();
     initMusic();
     loadPhotos();
+    if (me.couple) loadPeople();
   }
 
   function renderTogether() {
@@ -422,9 +432,20 @@
       : `вместе с ${dayLabel(start)}`;
   }
 
-  function renderWho() {
-    const a = author();
-    $("who-btn").textContent = a ? `Я — ${a} (сменить)` : "Кто я?";
+  async function loadPeople() {
+    const { data, error } = await sb.from("people").select("user_id, name, email");
+    if (error) { console.error(error); return; }
+    for (const r of data) people.set(r.user_id, r);
+  }
+
+  function toPhoto(r, thumbUrl) {
+    return {
+      id: r.id, full_path: r.full_path, thumb_path: r.thumb_path,
+      caption: r.caption || "", author: r.author || "", music: r.music || null,
+      width: r.width, height: r.height, created_at: r.created_at, thumbUrl,
+      likeCount: (r.likes && r.likes[0] && r.likes[0].count) || 0,
+      commentCount: (r.comments && r.comments[0] && r.comments[0].count) || 0,
+    };
   }
 
   async function loadPhotos() {
@@ -434,12 +455,16 @@
       g.append(h("p", { class: "loading" }, "Загружаю наши фото…"));
     }
     try {
-      photos = await store.list();
+      const { data, error } = await sb.from("photos")
+        .select("*, likes(count), comments(count)").order("created_at", { ascending: false });
+      if (error) throw error;
+      const thumbs = await sign(data.map((r) => r.thumb_path));
+      photos = data.map((r, i) => toPhoto(r, thumbs[i]));
       lastLoad = Date.now();
       renderGallery();
     } catch (e) {
       console.error(e);
-      if (!(await store.hasSession().catch(() => false))) return relock();
+      if (!(await currentSession().catch(() => null))) return relock();
       g.textContent = "";
       g.append(h("div", { class: "empty" },
         h("p", {}, "Не получилось загрузить фото."),
@@ -454,8 +479,10 @@
     if (!photos.length) {
       g.append(h("div", { class: "empty" },
         h("p", { class: "empty-title" }, "Здесь пока пусто"),
-        h("p", {}, "Загрузите первое совместное фото — оно сразу появится у вас обоих."),
-        h("button", { type: "button", class: "btn btn-primary", onclick: pickFiles }, "Добавить фото")));
+        me.couple
+          ? [h("p", {}, "Загрузите первое совместное фото — оно сразу появится у вас обоих."),
+            h("button", { type: "button", class: "btn btn-primary", onclick: pickFiles }, "Добавить фото")]
+          : h("p", {}, "Скоро здесь появятся наши фото ❤️")));
       return;
     }
     let group = null;
@@ -472,17 +499,23 @@
       }
       const img = h("img", { src: p.thumbUrl, alt: p.caption || "Наше фото", loading: "lazy", decoding: "async" });
       if (p.width && p.height) { img.width = p.width; img.height = p.height; }
-      group.append(h("button", { type: "button", class: "tile", onclick: () => openLightbox(i) },
-        img, p.caption ? h("span", { class: "tile-cap" }, p.caption) : null));
+      const stats = [];
+      if (p.likeCount) stats.push(h("span", { class: "st-heart" }, icon("heart"), String(p.likeCount)));
+      if (p.commentCount) stats.push(h("span", {}, icon("comment"), String(p.commentCount)));
+      if (p.music) stats.push(h("span", { title: "У фото есть песня" }, icon("note")));
+      const foot = p.caption || stats.length
+        ? h("span", { class: "tile-foot" }, h("span", { class: "tile-cap" }, p.caption), stats.length ? h("span", { class: "tile-stats" }, stats) : null)
+        : null;
+      group.append(h("button", { type: "button", class: "tile", onclick: () => openLightbox(i) }, img, foot));
     });
   }
 
   function relock() {
-    try { sessionStorage.removeItem("as-gate"); } catch {}
+    ss.del("as-gate");
     location.reload();
   }
 
-  /* ---------- upload ---------- */
+  /* ---------- upload (only the couple) ---------- */
 
   function pickFiles() { $("file-input").click(); }
 
@@ -515,8 +548,27 @@
     return new Promise((res, rej) => c.toBlob((b) => (b ? res({ blob: b, w, h: hh }) : rej(new Error("encode"))), "image/jpeg", quality));
   }
 
+  async function addPhoto({ full, thumb, width, height }) {
+    const id = crypto.randomUUID();
+    const full_path = `full/${id}.jpg`;
+    const thumb_path = `thumb/${id}.jpg`;
+    const opts = { contentType: "image/jpeg", cacheControl: "31536000" };
+    check(await sb.storage.from(BUCKET).upload(full_path, full, opts));
+    try {
+      check(await sb.storage.from(BUCKET).upload(thumb_path, thumb, opts));
+      const { data, error } = await sb.from("photos")
+        .insert({ id, full_path, thumb_path, width, height, author: me.name }).select().single();
+      if (error) throw error;
+      return toPhoto(data, (await sign([thumb_path]))[0]);
+    } catch (e) {
+      await sb.storage.from(BUCKET).remove([full_path, thumb_path]);
+      throw e;
+    }
+  }
+
   let uploading = false;
   async function uploadFiles(fileList) {
+    if (!me || !me.couple) return;
     const files = [...fileList].filter((f) => f.type.startsWith("image/") || /\.(heic|heif)$/i.test(f.name));
     if (!files.length) return;
     if (uploading) { toast("Подождите, ещё загружаются прошлые фото"); return; }
@@ -530,8 +582,7 @@
         const full = await resize(src, 2560, 0.88);
         const thumb = await resize(src, 720, 0.8);
         if (src.close) src.close();
-        const item = await store.add({ full: full.blob, thumb: thumb.blob, width: full.w, height: full.h, author: author() });
-        photos.unshift(item);
+        photos.unshift(await addPhoto({ full: full.blob, thumb: thumb.blob, width: full.w, height: full.h }));
         renderGallery();
         ok++;
       } catch (e) {
@@ -546,26 +597,31 @@
     else toast(ok > 1 ? `Добавлено ${ok} фото ❤️` : "Фото добавлено ❤️");
   }
 
-  /* ---------- lightbox ---------- */
+  /* ---------- photo view: likes, comments, music ---------- */
 
   let lb = -1;
   let lbToken = 0;
+  let detail = { likes: [], comments: [] };
 
   function openLightbox(i) {
     lb = i;
-    $("lightbox").hidden = false;
+    const box = $("lightbox");
+    box.hidden = false;
+    box.scrollTop = 0;
     document.body.classList.add("no-scroll");
     history.pushState({ lb: true }, "");
     showPhoto();
-    $("lb-close").focus({ preventScroll: true });
   }
 
   function hideLightbox() {
     if (lb < 0) return;
     lb = -1;
+    lbToken++;
     $("lightbox").hidden = true;
     $("lb-img").removeAttribute("src");
+    $("lb-music").textContent = "";
     document.body.classList.remove("no-scroll");
+    resumeMain();
   }
 
   function closeLightbox() {
@@ -573,44 +629,218 @@
     else hideLightbox();
   }
 
-  async function showPhoto() {
+  function showPhoto() {
     const p = photos[lb];
     if (!p) return closeLightbox();
     const token = ++lbToken;
     const img = $("lb-img");
     img.src = p.thumbUrl;
     img.alt = p.caption || "Наше фото";
-    $("lb-caption").value = p.caption || "";
-    const d = new Date(p.created_at);
-    const who = p.author && PEOPLE[p.author] ? `${PEOPLE[p.author]} ${p.author} · ` : "";
-    $("lb-meta").textContent = who + dayLabel(d);
+    $("lb-caption").hidden = !me.couple;
+    $("lb-caption").value = p.caption;
+    $("lb-caption-text").textContent = p.caption;
+    $("lb-caption-text").hidden = me.couple || !p.caption;
+    $("lb-meta").textContent = (ADDED[p.author] ? `${ADDED[p.author]} ${p.author} · ` : "") + dayLabel(new Date(p.created_at));
     $("lb-prev").disabled = lb <= 0;
     $("lb-next").disabled = lb >= photos.length - 1;
-    try {
-      const url = await store.fullUrl(p);
+    $("lb-delete").hidden = !me.couple;
+    $("lb-side").scrollTop = 0;
+    $("lb-cinput").value = "";
+    fitTextarea();
+    detail = { likes: [], comments: [] };
+    renderLikes(p, true);
+    renderComments(p, true);
+    renderPhotoMusic(p);
+    sign([p.full_path]).then(([url]) => {
       const full = new Image();
       full.onload = () => { if (token === lbToken) img.src = url; };
       full.src = url;
-    } catch (e) { console.error(e); }
+    }).catch((e) => console.error(e));
+    loadDetails(p, token);
+  }
+
+  async function loadDetails(p, token) {
+    try {
+      const [l, c] = await Promise.all([
+        sb.from("likes").select("user_id, name, is_couple, created_at").eq("photo_id", p.id).order("created_at"),
+        sb.from("comments").select("id, user_id, name, is_couple, body, created_at").eq("photo_id", p.id).order("created_at"),
+      ]);
+      if (l.error) throw l.error;
+      if (c.error) throw c.error;
+      if (token !== lbToken) return;
+      detail = { likes: l.data, comments: c.data };
+      const changed = p.likeCount !== l.data.length || p.commentCount !== c.data.length;
+      p.likeCount = l.data.length;
+      p.commentCount = c.data.length;
+      if (changed) renderGallery();
+      renderLikes(p);
+      renderComments(p);
+      if (me.couple && [...l.data, ...c.data].some((x) => !x.is_couple && !people.has(x.user_id))) {
+        await loadPeople();
+        if (token === lbToken) { renderLikes(p); renderComments(p); }
+      }
+    } catch (e) {
+      console.error(e);
+      if (token !== lbToken) return;
+      $("lb-clist").textContent = "";
+      $("lb-clist").append(h("li", { class: "c-empty" }, "Не получилось загрузить комментарии."));
+    }
+  }
+
+  const withEmail = (x) => {
+    const email = me.couple && !x.is_couple ? (people.get(x.user_id) || {}).email : "";
+    return email || "";
+  };
+
+  function renderLikes(p, loading) {
+    const btn = $("lb-like");
+    const liked = !loading && detail.likes.some((x) => x.user_id === me.id);
+    btn.classList.toggle("on", liked);
+    btn.setAttribute("aria-pressed", String(liked));
+    btn.disabled = !!loading;
+    const n = loading ? p.likeCount : detail.likes.length;
+    $("lb-like-count").textContent = n ? String(n) : "";
+    const line = $("lb-likers");
+    line.textContent = "";
+    if (loading || !detail.likes.length) return;
+    line.textContent = "Понравилось: " + detail.likes.map((x) => {
+      const email = withEmail(x);
+      return email ? `${x.name} (${email})` : x.name;
+    }).join(", ");
+  }
+
+  function renderComments(p, loading) {
+    const list = $("lb-clist");
+    list.textContent = "";
+    const n = loading ? p.commentCount : detail.comments.length;
+    $("lb-ccount").textContent = n ? String(n) : "";
+    $("lb-ccount-top").textContent = n ? String(n) : "";
+    if (loading) { list.append(h("li", { class: "c-empty" }, "Загружаю комментарии…")); return; }
+    if (!detail.comments.length) { list.append(h("li", { class: "c-empty" }, "Пока нет комментариев. Напишите первым!")); return; }
+    for (const c of detail.comments) {
+      const email = withEmail(c);
+      const canDelete = c.user_id === me.id || me.couple;
+      list.append(h("li", { class: "comment" + (c.is_couple ? " from-couple" : "") },
+        h("div", { class: "c-head" },
+          h("b", {}, c.name),
+          c.is_couple ? h("span", { class: "c-badge", title: "Автор альбома" }, icon("heart")) : null,
+          email ? h("span", { class: "c-email" }, email) : null,
+          h("span", { class: "c-time" }, ago(c.created_at)),
+          canDelete ? h("button", { type: "button", class: "c-del", "aria-label": "Удалить комментарий", title: "Удалить", onclick: () => deleteComment(c) }, icon("close")) : null),
+        h("p", { class: "c-body" }, c.body)));
+    }
+  }
+
+  let likeBusy = false;
+  async function toggleLike(onlyAdd) {
+    const p = photos[lb];
+    if (!p || likeBusy || $("lb-like").disabled) return;
+    const liked = detail.likes.some((x) => x.user_id === me.id);
+    if (liked && onlyAdd) return;
+    likeBusy = true;
+    try {
+      if (liked) {
+        check(await sb.from("likes").delete().eq("photo_id", p.id).eq("user_id", me.id));
+        detail.likes = detail.likes.filter((x) => x.user_id !== me.id);
+      } else {
+        const { data, error } = await sb.from("likes").insert({ photo_id: p.id })
+          .select("user_id, name, is_couple, created_at").single();
+        if (error) throw error;
+        detail.likes.push(data);
+        const b = $("lb-like");
+        b.classList.remove("pop");
+        void b.offsetWidth;
+        b.classList.add("pop");
+      }
+      p.likeCount = detail.likes.length;
+      renderLikes(p);
+      renderGallery();
+    } catch (e) {
+      console.error(e);
+      toast("Не получилось поставить лайк");
+    } finally {
+      likeBusy = false;
+    }
+  }
+
+  function burst() {
+    const b = $("lb-burst");
+    b.classList.remove("go");
+    void b.offsetWidth;
+    b.classList.add("go");
+  }
+
+  async function addComment(e) {
+    e.preventDefault();
+    const p = photos[lb];
+    const input = $("lb-cinput");
+    const body = input.value.trim();
+    if (!p || !body) return;
+    const btn = $("lb-csend");
+    btn.disabled = true;
+    try {
+      const { data, error } = await sb.from("comments").insert({ photo_id: p.id, body })
+        .select("id, user_id, name, is_couple, body, created_at").single();
+      if (error) throw error;
+      if (photos[lb] === p) {
+        detail.comments.push(data);
+        input.value = "";
+        fitTextarea();
+        renderComments(p);
+        const last = $("lb-clist").lastElementChild;
+        if (last) last.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      }
+      p.commentCount++;
+      renderGallery();
+    } catch (err) {
+      console.error(err);
+      toast("Не получилось отправить комментарий");
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function deleteComment(c) {
+    if (!confirm("Удалить этот комментарий?")) return;
+    const p = photos[lb];
+    try {
+      check(await sb.from("comments").delete().eq("id", c.id));
+    } catch (e) {
+      console.error(e);
+      toast("Не получилось удалить комментарий");
+      return;
+    }
+    detail.comments = detail.comments.filter((x) => x.id !== c.id);
+    if (p) {
+      p.commentCount = detail.comments.length;
+      renderComments(p);
+      renderGallery();
+    }
+  }
+
+  function fitTextarea() {
+    const t = $("lb-cinput");
+    t.style.height = "auto";
+    t.style.height = Math.min(160, t.scrollHeight + 2) + "px";
   }
 
   function step(dir) {
     const n = lb + dir;
     if (lb < 0 || n < 0 || n >= photos.length) return;
-    saveCaption();
+    if (me.couple) saveCaption();
     lb = n;
     showPhoto();
   }
 
   async function saveCaption() {
     const p = photos[lb];
-    if (!p) return;
+    if (!p || !me.couple) return;
     const v = $("lb-caption").value.trim();
-    if (v === (p.caption || "")) return;
+    if (v === p.caption) return;
     const old = p.caption;
     p.caption = v;
     try {
-      await store.setCaption(p, v);
+      check(await sb.from("photos").update({ caption: v }).eq("id", p.id));
       renderGallery();
       toast("Подпись сохранена");
     } catch (e) {
@@ -622,15 +852,19 @@
 
   async function deletePhoto() {
     const p = photos[lb];
-    if (!p) return;
-    if (!confirm("Удалить это фото? Оно пропадёт у вас обоих.")) return;
+    if (!p || !me.couple) return;
+    if (!confirm("Удалить это фото? Оно пропадёт у всех, вместе с лайками и комментариями.")) return;
     try {
-      await store.remove(p);
+      check(await sb.from("photos").delete().eq("id", p.id));
+      await sb.storage.from(BUCKET).remove([p.full_path, p.thumb_path]);
     } catch (e) {
       console.error(e);
       toast("Не получилось удалить фото");
       return;
     }
+    delete urlCache[p.full_path];
+    delete urlCache[p.thumb_path];
+    saveUrlCache();
     photos = photos.filter((x) => x !== p);
     renderGallery();
     toast("Фото удалено");
@@ -643,10 +877,11 @@
     const p = photos[lb];
     if (!p) return;
     try {
-      const blob = await store.fullBlob(p);
-      const u = URL.createObjectURL(blob);
-      const d = new Date(p.created_at);
-      const a = h("a", { href: u, download: `aziz-sevinch-${d.toISOString().slice(0, 10)}.jpg` });
+      const [url] = await sign([p.full_path]);
+      const res = await fetch(url);
+      if (!res.ok) throw new Error("download " + res.status);
+      const u = URL.createObjectURL(await res.blob());
+      const a = h("a", { href: u, download: `aziz-sevinch-${new Date(p.created_at).toISOString().slice(0, 10)}.jpg` });
       document.body.append(a);
       a.click();
       a.remove();
@@ -659,7 +894,7 @@
 
   /* ---------- music (Яндекс Музыка) ---------- */
 
-  // Принимает ссылку на трек/альбом/плейлист или HTML-код плеера и возвращает адрес плеера.
+  // Принимает ссылку на трек, альбом или плейлист либо HTML-код плеера и возвращает адрес плеера.
   function parseMusic(input) {
     let s = String(input || "").trim();
     let height = 0;
@@ -690,76 +925,143 @@
     return { src: out, height: Math.min(560, Math.max(100, height)) };
   }
 
-  function applyMusic(m) {
+  // Сохранённое значение снова проверяется: в плеер попадают только адреса Яндекс Музыки.
+  function storedMusic(json) {
+    if (!json) return null;
+    try {
+      const o = JSON.parse(json);
+      const m = parseMusic(o.src);
+      if (m && o.height) m.height = Math.min(560, Math.max(100, +o.height || m.height));
+      return m;
+    } catch { return null; }
+  }
+
+  const musicFrame = (m) => h("iframe", {
+    src: m.src, title: "Яндекс Музыка", allow: "autoplay; clipboard-write; encrypted-media", style: `height:${m.height}px`,
+  });
+
+  let mainMusic = null;
+  let mainSuspended = false;
+
+  function applyMain() {
     const frame = $("music-frame");
     frame.textContent = "";
-    $("music-hint").hidden = !m;
-    if (!m) {
+    $("music").hidden = !mainMusic && !me.couple;
+    $("music-change").hidden = !me.couple;
+    $("music-hint").hidden = !mainMusic;
+    if (mainMusic) { frame.append(musicFrame(mainMusic)); return; }
+    if (me.couple) {
       frame.append(h("div", { class: "music-empty" },
         h("p", {}, "Здесь будет играть наша песня"),
-        h("button", { type: "button", class: "btn btn-primary btn-sm", onclick: openMusicDialog }, "Добавить песню")));
-      return;
+        h("button", { type: "button", class: "btn btn-primary btn-sm", onclick: () => openMusicDialog("main") }, "Добавить песню")));
     }
-    frame.append(h("iframe", {
-      src: m.src, title: "Яндекс Музыка", allow: "autoplay; clipboard-write; encrypted-media",
-      style: `height:${m.height}px`,
-    }));
   }
 
   async function initMusic() {
-    $("music").hidden = false;
-    setMusicOpen(true);
-    let m = null;
     try {
-      const saved = await store.getSetting("music");
-      if (saved) {
-        const o = JSON.parse(saved);
-        m = parseMusic(o.src);
-        if (m && o.height) m.height = Math.min(560, Math.max(100, +o.height || m.height));
-      }
+      const { data, error } = await sb.from("settings").select("value").eq("key", "music").maybeSingle();
+      if (error) throw error;
+      mainMusic = storedMusic(data && data.value);
     } catch (e) { console.error(e); }
-    if (!m && CFG.music) m = parseMusic(CFG.music);
-    applyMusic(m);
+    if (!mainMusic && CFG.music) mainMusic = parseMusic(CFG.music);
+    applyMain();
+    setMusicOpen(!!mainMusic);
   }
 
-  // Открытый плеер сворачивается, когда листают фото. Он остаётся на странице, музыка не прерывается.
+  // Песня фото и общая песня не должны играть одновременно: когда включают песню фото,
+  // общий плеер выгружается, а после закрытия фото возвращается.
+  function suspendMain() {
+    if (mainSuspended || !mainMusic) return;
+    mainSuspended = true;
+    $("music-frame").textContent = "";
+  }
+  function resumeMain() {
+    if (!mainSuspended) return;
+    mainSuspended = false;
+    applyMain();
+  }
+
+  function renderPhotoMusic(p) {
+    const box = $("lb-music");
+    box.textContent = "";
+    const m = storedMusic(p.music);
+    if (m) {
+      box.append(
+        h("div", { class: "lbm-head" }, icon("note"), h("span", {}, "Песня этого фото"),
+          me.couple ? h("button", { type: "button", class: "link", onclick: () => openMusicDialog("photo") }, "Сменить") : null),
+        musicFrame(m));
+    } else if (me.couple) {
+      box.append(h("button", { type: "button", class: "btn btn-ghost btn-sm", onclick: () => openMusicDialog("photo") },
+        icon("note"), "Добавить песню к фото"));
+    }
+  }
+
+  // Плеер в углу сворачивается, когда листают фото; музыка при этом не прерывается.
   let musicY = 0;
   function setMusicOpen(open) {
     $("music").classList.toggle("open", open);
     $("music-toggle").setAttribute("aria-expanded", String(open));
     musicY = window.scrollY;
   }
-  window.addEventListener("scroll", () => {
-    if ($("music").classList.contains("open") && Math.abs(window.scrollY - musicY) > 240) setMusicOpen(false);
-  }, { passive: true });
 
-  function openMusicDialog() {
+  let musicTarget = "main";
+  function openMusicDialog(target) {
+    musicTarget = target;
+    const forPhoto = target === "photo";
+    $("music-title").textContent = forPhoto ? "Песня для этого фото" : "Наша песня";
+    $("music-note").textContent = forPhoto
+      ? "Её сможет включить каждый, кто откроет это фото."
+      : "Она играет на всём сайте — у вас и у гостей.";
+    $("music-remove").hidden = !(forPhoto ? photos[lb] && photos[lb].music : mainMusic);
     $("music-input").value = "";
     $("music-error").textContent = "";
     $("music-dialog").showModal();
     $("music-input").focus();
   }
 
-  async function saveMusic(e) {
+  async function storeMusic(m) {
+    const val = m ? JSON.stringify(m) : null;
+    if (musicTarget === "photo") {
+      const p = photos[lb];
+      if (!p) return;
+      check(await sb.from("photos").update({ music: val }).eq("id", p.id));
+      p.music = val;
+      renderPhotoMusic(p);
+      renderGallery();
+    } else {
+      if (val) check(await sb.from("settings").upsert({ key: "music", value: val, updated_at: new Date().toISOString() }));
+      else check(await sb.from("settings").delete().eq("key", "music"));
+      mainMusic = m;
+      mainSuspended = false;
+      applyMain();
+      setMusicOpen(!!m);
+    }
+  }
+
+  async function musicAction(m, okText) {
+    $("music-save").disabled = true;
+    $("music-remove").disabled = true;
+    try {
+      await storeMusic(m);
+      $("music-dialog").close();
+      toast(okText);
+    } catch (err) {
+      console.error(err);
+      $("music-error").textContent = "Не получилось сохранить, попробуйте ещё раз.";
+    } finally {
+      $("music-save").disabled = false;
+      $("music-remove").disabled = false;
+    }
+  }
+
+  function saveMusic(e) {
     e.preventDefault();
     const m = parseMusic($("music-input").value);
     if (!m) {
       $("music-error").textContent = "Не похоже на ссылку Яндекс Музыки. Лучше всего вставить «HTML-код» из меню «Поделиться».";
       return;
     }
-    $("music-save").disabled = true;
-    try {
-      await store.setSetting("music", JSON.stringify(m));
-      applyMusic(m);
-      setMusicOpen(true);
-      $("music-dialog").close();
-      toast("Песня сохранена 🎵");
-    } catch (err) {
-      console.error(err);
-      $("music-error").textContent = "Не получилось сохранить, попробуйте ещё раз.";
-    } finally {
-      $("music-save").disabled = false;
-    }
+    musicAction(m, "Песня сохранена 🎵");
   }
 
   /* ---------- floating hearts on the gate ---------- */
@@ -792,61 +1094,91 @@
     $("lb-next").addEventListener("click", () => step(1));
     $("lb-delete").addEventListener("click", deletePhoto);
     $("lb-download").addEventListener("click", downloadPhoto);
+    $("lb-like").addEventListener("click", () => toggleLike(false));
+    $("lb-to-comments").addEventListener("click", () => {
+      $("lb-cform").scrollIntoView({ block: "center", behavior: "smooth" });
+      $("lb-cinput").focus({ preventScroll: true });
+    });
     $("lb-caption").addEventListener("change", saveCaption);
     $("lb-caption").addEventListener("keydown", (e) => { if (e.key === "Enter") e.target.blur(); });
-    $("lb-stage").addEventListener("click", (e) => { if (e.target.id === "lb-stage") closeLightbox(); });
+    $("lb-cform").addEventListener("submit", addComment);
+    $("lb-cinput").addEventListener("input", fitTextarea);
+    $("lb-cinput").addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey && !e.isComposing && matchMedia("(hover: hover)").matches) {
+        e.preventDefault();
+        $("lb-cform").requestSubmit();
+      }
+    });
+    const stage = $("lb-stage");
+    stage.addEventListener("click", (e) => { if (e.target === stage) closeLightbox(); });
+    stage.addEventListener("dblclick", (e) => {
+      if (e.target.id !== "lb-img") return;
+      burst();
+      toggleLike(true);
+    });
     window.addEventListener("popstate", hideLightbox);
 
-    let tx = null;
-    const stage = $("lb-stage");
-    stage.addEventListener("touchstart", (e) => { tx = e.touches.length === 1 ? e.touches[0].clientX : null; }, { passive: true });
+    let tx = null, ty = 0;
+    stage.addEventListener("touchstart", (e) => {
+      if (e.touches.length !== 1) { tx = null; return; }
+      tx = e.touches[0].clientX;
+      ty = e.touches[0].clientY;
+    }, { passive: true });
     stage.addEventListener("touchend", (e) => {
       if (tx == null) return;
       const dx = e.changedTouches[0].clientX - tx;
+      const dy = e.changedTouches[0].clientY - ty;
       tx = null;
-      if (Math.abs(dx) > 50) step(dx < 0 ? 1 : -1);
+      if (Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy) * 1.5) step(dx < 0 ? 1 : -1);
     });
 
     document.addEventListener("keydown", (e) => {
-      if (lb < 0 || e.target.id === "lb-caption") return;
-      if (e.key === "Escape") closeLightbox();
+      if (lb < 0 || $("music-dialog").open) return;
+      const typing = /^(INPUT|TEXTAREA)$/.test(e.target.tagName);
+      if (e.key === "Escape" && !typing) closeLightbox();
+      else if (typing) return;
       else if (e.key === "ArrowLeft") step(-1);
       else if (e.key === "ArrowRight") step(1);
     });
 
+    // Нажали на плеер песни фото — выгружаем общий плеер, чтобы песни не играли вместе.
+    window.addEventListener("blur", () => setTimeout(() => {
+      const a = document.activeElement;
+      if (a && a.tagName === "IFRAME" && $("lb-music").contains(a)) suspendMain();
+    }, 0));
+
     $("music-toggle").addEventListener("click", () => setMusicOpen(!$("music").classList.contains("open")));
-    $("music-change").addEventListener("click", openMusicDialog);
-    $("music-change-2").addEventListener("click", openMusicDialog);
+    $("music-change").addEventListener("click", () => openMusicDialog("main"));
+    $("music-change-2").addEventListener("click", () => openMusicDialog("main"));
     $("music-form").addEventListener("submit", saveMusic);
     $("music-cancel").addEventListener("click", () => $("music-dialog").close());
+    $("music-remove").addEventListener("click", () => musicAction(null, "Песня убрана"));
+    window.addEventListener("scroll", () => {
+      if ($("music").classList.contains("open") && Math.abs(window.scrollY - musicY) > 240) setMusicOpen(false);
+    }, { passive: true });
 
-    $("who-btn").addEventListener("click", () => {
-      const names = Object.keys(PEOPLE);
-      const next = names[(names.indexOf(author()) + 1) % names.length];
-      ls.set("as-author", next);
-      renderWho();
-      toast(`Теперь фото будут подписаны: ${next}`);
-    });
     $("logout-btn").addEventListener("click", async () => {
-      await store.logout().catch(() => {});
+      await sb.auth.signOut().catch(() => {});
+      ls.del("as-urls");
+      ls.del("as-guest");
       relock();
     });
 
-    // Перетаскивание фото на страницу (на компьютере)
+    // Перетаскивание фото на страницу (на компьютере, только для вас двоих)
     let depth = 0;
-    const hasFiles = (e) => e.dataTransfer && [...e.dataTransfer.types].includes("Files");
-    window.addEventListener("dragenter", (e) => { if (!appOpen || !hasFiles(e)) return; depth++; $("drop").hidden = false; });
+    const canDrop = (e) => appOpen && me && me.couple && e.dataTransfer && [...e.dataTransfer.types].includes("Files");
+    window.addEventListener("dragenter", (e) => { if (!canDrop(e)) return; depth++; $("drop").hidden = false; });
     window.addEventListener("dragleave", () => { if (--depth <= 0) { depth = 0; $("drop").hidden = true; } });
-    window.addEventListener("dragover", (e) => { if (appOpen && hasFiles(e)) e.preventDefault(); });
+    window.addEventListener("dragover", (e) => { if (canDrop(e)) e.preventDefault(); });
     window.addEventListener("drop", (e) => {
-      if (!appOpen || !hasFiles(e)) return;
+      if (!canDrop(e)) return;
       e.preventDefault();
       depth = 0;
       $("drop").hidden = true;
       uploadFiles(e.dataTransfer.files);
     });
 
-    // Вернулись на вкладку — подтягиваем новые фото второго человека
+    // Вернулись на вкладку — подтягиваем новые фото, лайки и комментарии
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "visible" && appOpen && lb < 0 && !uploading && Date.now() - lastLoad > 30000) loadPhotos();
     });
@@ -855,14 +1187,23 @@
   async function start() {
     wire();
     hearts();
-    let passed = false;
-    try { passed = sessionStorage.getItem("as-gate") === "1"; } catch {}
-    if (passed && author() && (await store.hasSession().catch(() => false))) {
-      $("gate").hidden = true;
-      openApp();
+    if (!configured) {
+      const box = gateScreen(null);
+      box.append(h("h2", {}, "Альбом ещё настраивается"), h("p", { class: "sub" }, "Загляните чуть позже ❤️"));
       return;
     }
-    showQuestion(0);
+    try {
+      const session = await currentSession();
+      if (session && coupleName(session.user.email)) {
+        if (ss.get("as-gate") === "1") return await enterApp();
+        return showQuestion(0);
+      }
+      if (session) return await enterApp();
+    } catch (e) {
+      console.error(e);
+      return showWelcome("Не получилось открыть альбом. Проверьте интернет.");
+    }
+    showWelcome();
   }
 
   start();

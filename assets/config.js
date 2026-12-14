@@ -1,10 +1,12 @@
 // Настройки сайта. Меняются здесь, код трогать не нужно.
 window.SITE_CONFIG = {
-  // Хранилище фото (Supabase → Project Settings → API).
-  // Пока пусто, сайт работает в демо-режиме: фото сохраняются только в этом браузере.
-  supabaseUrl: "",
-  supabaseKey: "",
-  loginEmail: "aziz.sevinch@example.com",
+  // Хранилище фото (Supabase → Project Settings → API). Этот ключ публичный, его можно хранить на сайте:
+  // что кому можно, решают права доступа в базе (supabase/setup.sql).
+  supabaseUrl: "https://aorrdspvvoiwkzmtluhs.supabase.co",
+  supabaseKey: "sb_publishable_41cf0F4Yz-k3hTUDrvklAA_wjHT1gCG",
+
+  // Аккаунты Азиза и Севинч. Сайт входит в них только после правильных ответов на викторину.
+  couple: { "Азиз": "aziz@example.com", "Севинч": "sevinch@example.com" },
 
   // Дата, с которой вы вместе (ГГГГ-ММ-ДД), для счётчика дней. Пусто — счётчик скрыт.
   startDate: "",
@@ -13,7 +15,8 @@ window.SITE_CONFIG = {
   // ссылка на Яндекс Музыку или HTML-код из «Поделиться → HTML-код».
   music: "",
 
-  // Викторина на входе. hash — хэш правильного ответа (считается tools/quiz-hash.mjs),
+  // Вопросы для Азиза и Севинч (гости их не видят: они входят по имени и почте).
+  // hash — хэш правильного ответа (считается tools/quiz-hash.mjs),
   // поэтому сами ответы в коде не видны. Поменяли текст варианта — пересчитайте хэш.
   quiz: [
     {
