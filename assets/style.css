@@ -58,13 +58,14 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
 /* Подпись в левом верхнем углу */
 .signature {
   position: absolute;
-  top: calc(10px + env(safe-area-inset-top));
-  left: 18px;
+  top: calc(12px + env(safe-area-inset-top));
+  left: 16px;
   z-index: 55;
-  padding: 0 6px 6px 0;
+  max-width: calc(100vw - 36px);
+  padding: 0 4px 4px 0;
   font-family: "Great Vibes", "Cormorant Garamond", cursive;
-  font-size: 36px;
-  line-height: 1.1;
+  font-size: 20px;
+  line-height: 1.15;
   background: linear-gradient(120deg, #f6dfb8 10%, #f0a3b1 90%);
   -webkit-background-clip: text;
   background-clip: text;
@@ -74,6 +75,7 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
   user-select: none;
 }
 .no-scroll .signature { visibility: hidden; }
+@media (min-width: 720px) { .signature { top: 16px; left: 22px; font-size: 22px; } }
 
 /* ---------- buttons ---------- */
 
