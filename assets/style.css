@@ -312,6 +312,15 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
 .field input:focus { border-color: var(--rose); }
 .field input.bad { border-color: var(--bad); }
 .guest-form .btn { margin-top: 6px; }
+.pw-wrap { position: relative; display: grid; }
+.pw-wrap input { padding-right: 104px; }
+.pw-eye {
+  position: absolute; top: 6px; right: 6px; bottom: 6px;
+  padding: 0 14px; border: 0; border-radius: 10px;
+  background: rgba(var(--hi-rgb), 0.08); color: var(--muted);
+  font: 600 13px/1 var(--sans); cursor: pointer;
+}
+.pw-eye:hover { color: var(--text); }
 .gate-switch { margin-top: 18px; }
 
 /* ---------- app ---------- */

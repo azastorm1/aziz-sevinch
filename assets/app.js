@@ -156,12 +156,19 @@
   let lastLoad = 0;
   let appOpen = false;
 
-  /* ---------- gate: guests and the couple ---------- */
+  /* ---------- gate: everyone answers the questions ---------- */
 
+  // Вход. Гость пишет имя, Азиз и Севинч нажимают «Мы Азиз и Севинч». Дальше все отвечают на вопросы:
+  // на каждый одна попытка, неверный ответ выкидывает в начало. Азиз и Севинч в конце вводят пароль
+  // админов. Из него получается пароль их аккаунта в Supabase, поэтому проверяет его сервер,
+  // а в коде сайта его нет.
   const QUIZ = CFG.quiz || [];
   const answers = {};
   const YES = ["Верно! ❤️", "Правильно 😍", "Да! 🥰", "Конечно 💞"];
-  const NO = ["Неа 🙈", "Подумай ещё 😏", "Мимо 💔", "Не-а, попробуй снова", "Холодно 🥶"];
+  const WRONG = "Неправильно 💔";
+  const KICKED = "Неправильный ответ 💔 Вход закрыт — начните сначала.";
+  let gateMode = "guest"; // "guest" или "couple"
+  let guestName = "";
 
   function gateScreen(quizStep) {
     const steps = $("steps");
@@ -191,55 +198,67 @@
     try { return JSON.parse(ls.get("as-guest") || "null"); } catch { return null; }
   }
 
+  function clearAnswers() {
+    for (const k of Object.keys(answers)) delete answers[k];
+  }
+
+  // Неверный ответ или пароль: показываем ошибку и через секунду возвращаем в начало
+  let kickTimer = 0;
+  function kickOut(note) {
+    clearAnswers();
+    clearTimeout(kickTimer);
+    kickTimer = setTimeout(() => showWelcome(note), 1200);
+  }
+
   function showWelcome(note) {
+    clearTimeout(kickTimer);
+    clearAnswers();
     const box = gateScreen(null);
     const saved = savedGuest() || {};
-    const name = h("input", { type: "text", autocomplete: "name", maxLength: 40, placeholder: "Как вас зовут", value: saved.name || "" });
-    const email = h("input", { type: "email", autocomplete: "email", inputMode: "email", maxLength: 254, placeholder: "name@mail.ru", value: saved.email || "" });
+    const name = h("input", { type: "text", autocomplete: "name", maxLength: 40, placeholder: "Как вас зовут", value: guestName || saved.name || "" });
     const mood = h("p", { class: "mood", role: "status" });
-    const btn = h("button", { type: "submit", class: "btn btn-primary btn-wide" }, "Войти в альбом");
     const form = h("form", { class: "guest-form", novalidate: true },
       h("label", { class: "field" }, h("span", {}, "Имя"), name),
-      h("label", { class: "field" }, h("span", {}, "Почта"), email),
-      btn);
-    [name, email].forEach((el) => el.addEventListener("input", () => el.classList.remove("bad")));
-    form.addEventListener("submit", async (e) => {
+      h("button", { type: "submit", class: "btn btn-primary btn-wide" }, "Дальше →"));
+    name.addEventListener("input", () => name.classList.remove("bad"));
+    form.addEventListener("submit", (e) => {
       e.preventDefault();
       const n = name.value.trim().replace(/\s+/g, " ");
-      const m = email.value.trim();
-      const okEmail = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(m);
       name.classList.toggle("bad", !n);
-      email.classList.toggle("bad", !okEmail);
-      if (!n || !okEmail) {
-        setMood(mood, !n ? "Напишите своё имя" : "Проверьте почту, например name@mail.ru", "no");
+      if (!n) {
+        setMood(mood, "Напишите своё имя", "no");
         shake();
         return;
       }
-      btn.disabled = true;
-      setMood(mood, "Входим…");
-      try {
-        await guestLogin(n, m);
-        ls.set("as-guest", JSON.stringify({ name: n, email: m }));
-        await enterApp();
-      } catch (err) {
-        console.error(err);
-        btn.disabled = false;
-        setMood(mood, "Не получилось войти. Проверьте интернет и попробуйте ещё раз.", "no");
-      }
+      startQuiz("guest", n);
     });
+    const count = QUIZ.length;
     box.append(
       h("h2", {}, "Добро пожаловать в наш альбом"),
-      h("p", { class: "sub" }, "Представьтесь, чтобы ставить лайки и писать комментарии"),
+      h("p", { class: "sub" }, count
+        ? `Представьтесь и ответьте на ${count} ${plural(count, "вопрос", "вопроса", "вопросов")} о нас. На каждый — одна попытка.`
+        : "Представьтесь, чтобы ставить лайки и писать комментарии"),
       form, mood,
-      h("button", { type: "button", class: "link gate-switch", onclick: () => showQuestion(0) }, "Мы Азиз и Севинч →"),
+      h("button", { type: "button", class: "link gate-switch", onclick: () => startQuiz("couple") }, "Мы Азиз и Севинч →"),
     );
-    if (note) setMood(mood, note, "no");
+    if (note) {
+      setMood(mood, note, "no");
+      shake();
+    }
   }
 
-  async function guestLogin(name, email) {
+  function startQuiz(mode, name) {
+    gateMode = mode;
+    if (name) guestName = name;
+    clearAnswers();
+    showQuestion(0);
+  }
+
+  async function guestLogin(name) {
     let session = await currentSession();
     if (session && !session.user.is_anonymous) {
-      await sb.auth.signOut();
+      // выходим только на этом устройстве, чтобы не выкинуть Азиза или Севинч на других
+      await sb.auth.signOut({ scope: "local" });
       session = null;
     }
     if (!session) {
@@ -248,7 +267,7 @@
       session = data.session;
     }
     check(await sb.from("people").upsert({
-      user_id: session.user.id, name, email, last_seen: new Date().toISOString(),
+      user_id: session.user.id, name, last_seen: new Date().toISOString(),
     }));
   }
 
@@ -258,7 +277,7 @@
     const box = gateScreen(i);
     box.append(h("p", { class: "q-num" }, `Вопрос ${i + 1} из ${QUIZ.length}`), h("h2", {}, q.text));
     const mood = h("p", { class: "mood", role: "status" });
-    const back = h("button", { type: "button", class: "link gate-switch", onclick: () => showWelcome() }, "← Я гость");
+    const back = h("button", { type: "button", class: "link gate-switch", onclick: () => showWelcome() }, "← Назад");
 
     if (q.dates) {
       const inputs = q.dates.map((name) => {
@@ -276,6 +295,7 @@
       form.addEventListener("submit", async (e) => {
         e.preventDefault();
         const btn = form.querySelector("button");
+        if (btn.disabled) return;
         let bad = false;
         const vals = inputs.map(({ input }) => {
           const p = parseDate(input.value);
@@ -283,16 +303,18 @@
           if (!p) bad = true;
           return p;
         });
+        // опечатка в формате — не ответ, её можно исправить
         if (bad) { setMood(mood, "Напишите дату так: 31.12.2000", "no"); shake(); return; }
         btn.disabled = true;
+        inputs.forEach(({ input }) => { input.readOnly = true; });
         setMood(mood, "Проверяю…");
         const joined = vals.join("|");
         const ok = (await pbkdf2(joined, `${SALT}:${q.id}`)) === q.hash;
-        btn.disabled = false;
         if (!ok) {
           inputs.forEach(({ input }) => input.classList.add("bad"));
-          setMood(mood, "Хотя бы одна дата неверная 🙈", "no");
+          setMood(mood, WRONG, "no");
           shake();
+          kickOut(KICKED);
           return;
         }
         inputs.forEach(({ input }) => { input.classList.remove("bad"); input.classList.add("good"); });
@@ -321,11 +343,12 @@
           await wait(750);
           showQuestion(i + 1);
         } else {
+          // одна попытка: после неверного ответа — снова в начало
           btn.classList.add("bad");
-          btn.disabled = true;
-          setMood(mood, pick(NO), "no");
+          for (const b of list.children) b.disabled = true;
+          setMood(mood, WRONG, "no");
           shake();
-          delete list.dataset.busy;
+          kickOut(KICKED);
         }
       });
       list.append(btn);
@@ -350,39 +373,107 @@
   }
 
   async function afterQuiz() {
+    if (gateMode === "guest") return enterAsGuest();
     const session = await currentSession().catch(() => null);
     const known = session && coupleName(session.user.email);
-    if (known) return enterAsCouple(known);
+    if (known) return askPassword(known);
     const box = gateScreen(QUIZ.length);
     box.append(
       h("p", { class: "q-num" }, "Все ответы верные"),
       h("h2", {}, "Это точно вы ❤️ А кто сейчас заходит?"),
       h("div", { class: "options two" },
         Object.keys(COUPLE).map((name) => h("button", {
-          type: "button", class: "option center", onclick: () => enterAsCouple(name),
+          type: "button", class: "option center", onclick: () => askPassword(name),
         }, name))),
     );
   }
 
-  async function enterAsCouple(name) {
+  async function enterAsGuest() {
     const box = gateScreen(QUIZ.length);
-    const status = h("p", { class: "mood" }, "Открываю наш альбом…");
-    box.append(h("h2", {}, `Привет, ${name} ❤️`), status);
+    const status = h("p", { class: "mood" }, "Входим…");
+    box.append(h("p", { class: "q-num" }, "Все ответы верные"), h("h2", {}, `Добро пожаловать, ${guestName} ❤️`), status);
     try {
-      const password = await sha(`${SALT}:pw:${QUIZ.map((q) => answers[q.id]).join("|")}`);
-      const { data, error } = await sb.auth.signInWithPassword({ email: COUPLE[name], password });
-      if (error) throw error;
-      check(await sb.from("people").upsert({
-        user_id: data.user.id, name, email: COUPLE[name], last_seen: new Date().toISOString(),
-      }));
-      ss.set("as-gate", "1");
+      await guestLogin(guestName);
+      ls.set("as-guest", JSON.stringify({ name: guestName }));
+      ls.set("as-quiz", "1");
       await enterApp();
-    } catch (e) {
-      console.error(e);
-      status.className = "mood no";
-      status.textContent = "Не получилось открыть альбом. Проверьте интернет.";
-      box.append(h("button", { type: "button", class: "btn btn-primary btn-wide", onclick: () => enterAsCouple(name) }, "Попробовать ещё раз"));
+    } catch (err) {
+      console.error(err);
+      setMood(status, "Не получилось войти. Проверьте интернет и попробуйте ещё раз.", "no");
+      box.append(h("button", { type: "button", class: "btn btn-primary btn-wide", onclick: () => enterAsGuest() }, "Попробовать ещё раз"));
     }
+  }
+
+  // Последний шаг для Азиза и Севинч — пароль админов. Тоже одна попытка.
+  function askPassword(name) {
+    const box = gateScreen(QUIZ.length);
+    const input = h("input", {
+      type: "password", autocomplete: "current-password", autocapitalize: "off",
+      maxLength: 100, placeholder: "Пароль", "aria-label": "Пароль админов",
+    });
+    const eye = h("button", { type: "button", class: "pw-eye" }, "Показать");
+    eye.addEventListener("click", () => {
+      const show = input.type === "password";
+      input.type = show ? "text" : "password";
+      eye.textContent = show ? "Скрыть" : "Показать";
+      input.focus({ preventScroll: true });
+    });
+    const btn = h("button", { type: "submit", class: "btn btn-primary btn-wide" }, "Войти");
+    const mood = h("p", { class: "mood", role: "status" });
+    const form = h("form", { class: "guest-form", novalidate: true },
+      h("div", { class: "field pw-field" }, h("span", {}, "Пароль админов"), h("div", { class: "pw-wrap" }, input, eye)),
+      btn);
+    input.addEventListener("input", () => input.classList.remove("bad"));
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (btn.disabled) return;
+      const pw = input.value.trim();
+      if (!pw) {
+        input.classList.add("bad");
+        setMood(mood, "Введите пароль", "no");
+        shake();
+        return;
+      }
+      btn.disabled = true;
+      input.readOnly = true;
+      setMood(mood, "Проверяю…");
+      try {
+        await enterAsCouple(name, pw);
+      } catch (err) {
+        console.error(err);
+        if (err && (err.code === "invalid_credentials" || /invalid login credentials/i.test(err.message || ""))) {
+          input.classList.add("bad");
+          setMood(mood, "Неверный пароль 💔", "no");
+          shake();
+          kickOut("Неверный пароль 💔 Вход закрыт — начните сначала.");
+          return;
+        }
+        btn.disabled = false;
+        input.readOnly = false;
+        setMood(mood, err && err.status === 429
+          ? "Слишком много попыток. Подождите пару минут и попробуйте снова."
+          : "Не получилось войти. Проверьте интернет и попробуйте ещё раз.", "no");
+      }
+    });
+    box.append(
+      h("p", { class: "q-num" }, "Последний шаг"),
+      h("h2", {}, `Привет, ${name} ❤️`),
+      h("p", { class: "sub" }, "Введите пароль админов. Попытка одна."),
+      form, mood,
+      h("button", { type: "button", class: "link gate-switch", onclick: () => showWelcome() }, "← Назад"),
+    );
+    setTimeout(() => input.focus({ preventScroll: true }), 50);
+  }
+
+  async function enterAsCouple(name, pw) {
+    const password = await sha(`${SALT}:admin:${pw}`);
+    const { data, error } = await sb.auth.signInWithPassword({ email: COUPLE[name], password });
+    if (error) throw error;
+    check(await sb.from("people").upsert({
+      user_id: data.user.id, name, email: COUPLE[name], last_seen: new Date().toISOString(),
+    }));
+    ss.set("as-gate", "1");
+    await enterApp();
   }
 
   async function enterApp() {
@@ -2001,6 +2092,7 @@
       await sb.auth.signOut().catch(() => {});
       ls.del("as-urls");
       ls.del("as-guest");
+      ls.del("as-quiz");
       relock();
     });
 
@@ -2039,9 +2131,10 @@
       const session = await currentSession();
       if (session && coupleName(session.user.email)) {
         if (ss.get("as-gate") === "1") return await enterApp();
-        return showQuestion(0);
+        return startQuiz("couple");
       }
-      if (session) return await enterApp();
+      // гость входит сразу, только если уже ответил на вопросы на этом устройстве
+      if (session && ls.get("as-quiz") === "1") return await enterApp();
     } catch (e) {
       console.error(e);
       return showWelcome("Не получилось открыть альбом. Проверьте интернет.");

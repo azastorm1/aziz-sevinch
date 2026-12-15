@@ -1,12 +1,12 @@
-// Считает хэши правильных ответов викторины и пароль входа в хранилище.
+// Считает хэши правильных ответов на вопросы.
 // Сами ответы в код сайта не попадают — только их хэши.
 //
 // Запуск:
 //   node tools/quiz-hash.mjs "<где познакомились>" "<кто начал>" "<когда начали встречаться>" "<ДД.ММ.ГГГГ Азиза>" "<ДД.ММ.ГГГГ Севинч>"
 //
 // Текст ответов 1–3 должен совпадать с вариантом из assets/config.js (регистр не важен).
-// Хэши вставьте в assets/config.js (поле hash у вопросов), а пароль задайте
-// пользователю в Supabase (Authentication → Users).
+// Хэши вставьте в assets/config.js (поле hash у вопросов).
+// Пароль админов от ответов не зависит: он меняется через tools/admin-password.mjs.
 
 import { createHash, pbkdf2Sync } from "node:crypto";
 
@@ -47,4 +47,3 @@ console.log("q1:", sha(`${SALT}:q1:${norm(a1)}`));
 console.log("q2:", sha(`${SALT}:q2:${norm(a2)}`));
 console.log("q3:", sha(`${SALT}:q3:${norm(a3)}`));
 console.log("q4:", pbkdf2Sync(q4, `${SALT}:q4`, ITERATIONS, 32, "sha256").toString("hex"));
-console.log("password:", sha(`${SALT}:pw:${[norm(a1), norm(a2), norm(a3), q4].join("|")}`));
