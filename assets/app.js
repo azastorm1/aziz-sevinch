@@ -412,8 +412,11 @@
     document.body.classList.toggle("is-couple", me.couple);
     $("add-btn").hidden = !me.couple;
     $("music-change-2").hidden = !me.couple;
+    $("theme-btn").hidden = !me.couple;
+    $("theme-btn-2").hidden = !me.couple;
     $("me-line").textContent = `Вы вошли как ${me.name}`;
     renderTogether();
+    initTheme();
     initMusic();
     loadPhotos();
     if (me.couple) loadPeople();
@@ -619,9 +622,8 @@
     lbToken++;
     $("lightbox").hidden = true;
     $("lb-img").removeAttribute("src");
-    $("lb-music").textContent = "";
     document.body.classList.remove("no-scroll");
-    resumeMain();
+    syncMusic();
   }
 
   function closeLightbox() {
@@ -644,6 +646,7 @@
     $("lb-prev").disabled = lb <= 0;
     $("lb-next").disabled = lb >= photos.length - 1;
     $("lb-delete").hidden = !me.couple;
+    $("lb-wall").hidden = !me.couple;
     $("lb-side").scrollTop = 0;
     $("lb-cinput").value = "";
     fitTextarea();
@@ -962,21 +965,231 @@
     allowFullscreen: true, referrerPolicy: "strict-origin-when-cross-origin",
   });
 
+  /* ---------- music: who plays when ---------- */
+
+  // Два плеера YouTube: общий (в углу) и плеер фото (в просмотре фото). Играет только один:
+  // песня открытого фото, если у него есть своя, иначе общая. Плеер фото не пересоздаётся,
+  // поэтому, когда его один раз включили, следующие песни фото включаются сами.
+  // Если музыку поставили на паузу, новые песни сами не включаются, пока снова не нажмут ▶.
+  const ST = { UNSTARTED: -1, ENDED: 0, PLAYING: 1, PAUSED: 2, BUFFERING: 3, CUED: 5 };
+  const songKey = (m) => (m ? `${m.v || ""}|${m.list || ""}|${m.start || 0}` : "");
+
   let mainMusic = null;
-  let mainSuspended = false;
+  let musicOn = true;       // музыку не выключали
+  let musicStarted = false; // музыка уже хоть раз заиграла
+  let photoActive = false;  // у открытого фото есть своя песня
+
+  let ytApi = null;
+  function loadYT() {
+    if (window.YT && window.YT.Player) return Promise.resolve(window.YT);
+    if (!ytApi) {
+      ytApi = new Promise((resolve, reject) => {
+        const prev = window.onYouTubeIframeAPIReady;
+        window.onYouTubeIframeAPIReady = () => {
+          if (typeof prev === "function") prev();
+          resolve(window.YT);
+        };
+        const s = document.createElement("script");
+        s.src = "https://www.youtube.com/iframe_api";
+        s.async = true;
+        s.onerror = () => reject(new Error("YouTube API не загрузился"));
+        document.head.append(s);
+        setTimeout(() => reject(new Error("YouTube API: нет ответа")), 20000);
+      });
+      ytApi.catch(() => { ytApi = null; });
+    }
+    return ytApi;
+  }
+
+  function makeDeck(box, msg) {
+    return {
+      box, msg, player: null, ready: false, plain: false, song: null, key: "",
+      queued: null, wantPlay: false, state: ST.UNSTARTED, selfPause: false, failed: false, timer: 0,
+    };
+  }
+  const mainDeck = makeDeck($("music-frame"), $("music-msg"));
+  const photoDeck = makeDeck($("lbm-player"), $("lbm-msg"));
+  const activeDeck = () => (photoActive && !photoDeck.failed ? photoDeck : mainDeck);
+  const deckBusy = (d) => d.state === ST.PLAYING || d.state === ST.BUFFERING;
+
+  function deckMsg(d, text) {
+    d.msg.textContent = text || "";
+    d.msg.hidden = !text;
+  }
+
+  function deckClear(d) {
+    clearTimeout(d.timer);
+    if (d.player) { try { d.player.destroy(); } catch {} }
+    Object.assign(d, {
+      player: null, ready: false, plain: false, song: null, key: "", queued: null,
+      wantPlay: false, state: ST.UNSTARTED, selfPause: false, failed: false,
+    });
+    d.box.textContent = "";
+    deckMsg(d, "");
+  }
+
+  function ytVars(m, autoplay) {
+    const v = { playsinline: 1, rel: 0, autoplay: autoplay ? 1 : 0, origin: location.origin };
+    if (m.list) { v.listType = "playlist"; v.list = m.list; }
+    if (m.v && m.start) v.start = m.start;
+    return v;
+  }
+
+  async function deckLoad(d, m, autoplay) {
+    const key = songKey(m);
+    if (key === d.key) {
+      if (autoplay && !d.failed) deckPlay(d);
+      return;
+    }
+    clearTimeout(d.timer);
+    Object.assign(d, { key, song: m, failed: false, wantPlay: false, selfPause: false });
+    deckMsg(d, "");
+    let YT;
+    try {
+      YT = await loadYT();
+    } catch (e) {
+      console.error(e);
+      if (d.key !== key) return;
+      // YouTube API не загрузился: обычный плеер, просто без автопереключения.
+      d.box.textContent = "";
+      d.box.append(musicFrame(m));
+      d.plain = true;
+      return;
+    }
+    if (d.key !== key) return;
+    autoplay = autoplay && d === activeDeck();
+    if (d.plain) { d.box.textContent = ""; d.plain = false; }
+    if (!d.player) {
+      const mount = h("div");
+      d.box.append(mount);
+      d.ready = false;
+      d.state = ST.UNSTARTED;
+      d.player = new YT.Player(mount, {
+        host: "https://www.youtube-nocookie.com",
+        width: "100%",
+        height: "100%",
+        videoId: m.v || undefined,
+        playerVars: ytVars(m, autoplay),
+        events: {
+          onReady: () => deckReady(d),
+          onStateChange: (e) => deckState(d, e.data),
+          onError: (e) => deckError(d, e.data),
+        },
+      });
+      if (autoplay) deckWatch(d);
+      return;
+    }
+    if (!d.ready) { d.queued = { m, autoplay }; return; }
+    deckCue(d, m, autoplay);
+  }
+
+  function deckCue(d, m, autoplay) {
+    const p = d.player;
+    d.state = ST.UNSTARTED;
+    if (m.v) {
+      const o = { videoId: m.v, startSeconds: m.start || 0 };
+      if (autoplay) p.loadVideoById(o); else p.cueVideoById(o);
+    } else {
+      const o = { list: m.list, listType: "playlist" };
+      if (autoplay) p.loadPlaylist(o); else p.cuePlaylist(o);
+    }
+    if (autoplay) deckWatch(d);
+  }
+
+  function deckReady(d) {
+    d.ready = true;
+    if (d.queued) {
+      const q = d.queued;
+      d.queued = null;
+      deckCue(d, q.m, q.autoplay && d === activeDeck());
+    } else if (d.wantPlay) {
+      d.wantPlay = false;
+      if (d === activeDeck()) d.player.playVideo();
+    }
+  }
+
+  function deckPlay(d) {
+    if (!d.song || d.failed || d.plain) return;
+    d.selfPause = false;
+    if (d.ready) d.player.playVideo();
+    else if (d.queued) d.queued.autoplay = true;
+    else d.wantPlay = true;
+    deckWatch(d);
+  }
+
+  function deckPause(d) {
+    clearTimeout(d.timer);
+    d.wantPlay = false;
+    if (d.queued) d.queued.autoplay = false;
+    if (d.ready && deckBusy(d)) {
+      d.selfPause = true;
+      d.player.pauseVideo();
+    }
+  }
+
+  // Если браузер не дал музыке включиться самой, подсказываем нажать ▶ в плеере.
+  function deckWatch(d) {
+    clearTimeout(d.timer);
+    d.timer = setTimeout(() => {
+      if (d === activeDeck() && musicOn && d.song && !d.failed && !deckBusy(d)) {
+        deckMsg(d, "Нажмите ▶ в плеере — браузер не дал музыке включиться самой.");
+        if (d === mainDeck && lb < 0) setMusicOpen(true);
+      }
+    }, 4000);
+  }
+
+  function deckState(d, s) {
+    d.state = s;
+    if (s === ST.PLAYING) {
+      clearTimeout(d.timer);
+      deckMsg(d, "");
+      if (d !== activeDeck()) { deckPause(d); return; }
+      musicOn = true;
+      musicStarted = true;
+      if (d.song && d.song.list) d.player.setLoop(true);
+      deckPause(d === mainDeck ? photoDeck : mainDeck);
+    } else if (s === ST.PAUSED) {
+      if (d.selfPause) d.selfPause = false;
+      else if (d === activeDeck() && document.visibilityState === "visible") musicOn = false;
+    } else if (s === ST.ENDED && d.song && !d.song.list && d === activeDeck()) {
+      // Песня закончилась — начинаем её сначала.
+      d.player.seekTo(d.song.start || 0, true);
+      d.player.playVideo();
+    }
+  }
+
+  function deckError(d, code) {
+    d.failed = true;
+    clearTimeout(d.timer);
+    const why = code === 100 ? "Это видео удалено или скрыто."
+      : code === 101 || code === 150 ? "Владелец этого видео запретил включать его на других сайтах."
+        : "Это видео не включается.";
+    deckMsg(d, why + (me && me.couple ? " Выберите другую ссылку на эту песню." : ""));
+    if (d === photoDeck && photoActive && musicOn && mainDeck.song) deckPlay(mainDeck);
+  }
+
+  // Открыли, пролистали или закрыли фото — решаем, какая песня должна играть.
+  function syncMusic() {
+    const p = lb >= 0 ? photos[lb] : null;
+    const m = p ? storedMusic(p.music) : null;
+    photoActive = !!m;
+    if (m && !(photoDeck.failed && photoDeck.key === songKey(m))) {
+      deckPause(mainDeck);
+      deckLoad(photoDeck, m, musicOn);
+    } else {
+      deckPause(photoDeck);
+      if (musicOn && mainDeck.song) deckPlay(mainDeck);
+    }
+  }
 
   function applyMain() {
-    const frame = $("music-frame");
-    frame.textContent = "";
     $("music").hidden = !mainMusic && !me.couple;
     $("music-change").hidden = !me.couple;
+    $("music-empty").hidden = !(me.couple && !mainMusic);
+    $("music-frame").hidden = !mainMusic;
     $("music-hint").hidden = !mainMusic;
-    if (mainMusic) { frame.append(musicFrame(mainMusic)); return; }
-    if (me.couple) {
-      frame.append(h("div", { class: "music-empty" },
-        h("p", {}, "Здесь будет играть наша песня"),
-        h("button", { type: "button", class: "btn btn-primary btn-sm", onclick: () => openMusicDialog("main") }, "Добавить песню")));
-    }
+    if (mainMusic) deckLoad(mainDeck, mainMusic, musicOn && !photoActive);
+    else deckClear(mainDeck);
   }
 
   async function initMusic() {
@@ -990,32 +1203,13 @@
     setMusicOpen(!!mainMusic);
   }
 
-  // Песня фото и общая песня не должны играть одновременно: когда включают песню фото,
-  // общий плеер выгружается, а после закрытия фото возвращается.
-  function suspendMain() {
-    if (mainSuspended || !mainMusic) return;
-    mainSuspended = true;
-    $("music-frame").textContent = "";
-  }
-  function resumeMain() {
-    if (!mainSuspended) return;
-    mainSuspended = false;
-    applyMain();
-  }
-
   function renderPhotoMusic(p) {
-    const box = $("lb-music");
-    box.textContent = "";
     const m = storedMusic(p.music);
-    if (m) {
-      box.append(
-        h("div", { class: "lbm-head" }, icon("note"), h("span", {}, "Песня этого фото"),
-          me.couple ? h("button", { type: "button", class: "link", onclick: () => openMusicDialog("photo") }, "Сменить") : null),
-        musicFrame(m));
-    } else if (me.couple) {
-      box.append(h("button", { type: "button", class: "btn btn-ghost btn-sm", onclick: () => openMusicDialog("photo") },
-        icon("note"), "Добавить песню к фото"));
-    }
+    $("lb-music").hidden = !m && !me.couple;
+    $("lbm-song").hidden = !m;
+    $("lbm-change").hidden = !me.couple;
+    $("lbm-add").hidden = !(me.couple && !m);
+    syncMusic();
   }
 
   // Плеер в углу сворачивается, когда листают фото; музыка при этом не прерывается.
@@ -1033,7 +1227,7 @@
     const forPhoto = target === "photo";
     $("music-title").textContent = forPhoto ? "Песня для этого фото" : "Наша песня";
     $("music-note").textContent = forPhoto
-      ? "Её сможет включить каждый, кто откроет это фото."
+      ? "Она включится сама, когда кто-нибудь откроет это фото."
       : "Она играет на всём сайте — у вас и у гостей.";
     $("music-remove").hidden = !(forPhoto ? storedMusic(photos[lb] && photos[lb].music) : mainMusic);
     $("music-input").value = "";
@@ -1044,6 +1238,7 @@
 
   async function storeMusic(m) {
     const val = m ? JSON.stringify(m) : null;
+    musicOn = true; // только что выбрали песню — её и включаем
     if (musicTarget === "photo") {
       const p = photos[lb];
       if (!p) return;
@@ -1055,7 +1250,6 @@
       if (val) check(await sb.from("settings").upsert({ key: "music", value: val, updated_at: new Date().toISOString() }));
       else check(await sb.from("settings").delete().eq("key", "music"));
       mainMusic = m;
-      mainSuspended = false;
       applyMain();
       setMusicOpen(!!m);
     }
@@ -1085,6 +1279,362 @@
       return;
     }
     musicAction(m, "Песня сохранена 🎵");
+  }
+
+  /* ---------- theme: colours and wallpaper ---------- */
+
+  // Оформление меняют только Азиз и Севинч, а видят все. Хранится в settings под ключом "theme":
+  // { preset, accent, wall, dim, blur }. Обои — копия фото в папке wallpaper/ хранилища.
+  const PRESETS = {
+    plum: { name: "Слива", mode: "dark", bg: "#150d13", bg2: "#1f141c", panel: "#241821", lb: "#0c070a", text: "#f7ebe8", muted: "#b8a2aa", ink: "255, 228, 236", accent: "#f0a3b1", accent2: "#e2788e", gold: "#ecc99a" },
+    night: { name: "Ночь", mode: "dark", bg: "#0c1020", bg2: "#131a2d", panel: "#182036", lb: "#070a14", text: "#eef1fb", muted: "#9ea8c7", ink: "214, 224, 255", accent: "#9db4ff", gold: "#e9d8a6" },
+    forest: { name: "Изумруд", mode: "dark", bg: "#0a1512", bg2: "#11201b", panel: "#162820", lb: "#060d0b", text: "#ebf5ef", muted: "#9db8aa", ink: "214, 245, 228", accent: "#e3c07a", gold: "#bfe3c9" },
+    coffee: { name: "Кофе", mode: "dark", bg: "#15100c", bg2: "#201812", panel: "#291f17", lb: "#0c0906", text: "#f6eee6", muted: "#bba795", ink: "255, 236, 220", accent: "#e0a96d", gold: "#f2d3a8" },
+    graphite: { name: "Графит", mode: "dark", bg: "#0d0d0f", bg2: "#161619", panel: "#1d1d21", lb: "#070708", text: "#f3f3f5", muted: "#a2a2aa", ink: "255, 255, 255", accent: "#ff6b81", gold: "#f3d7a1" },
+    blush: { name: "Пудра", mode: "light", bg: "#fbf3f1", bg2: "#f3e4e1", panel: "#ffffff", lb: "#f7ecea", text: "#2e1b23", muted: "#7f6973", ink: "74, 32, 48", accent: "#e8879e", gold: "#b8894a" },
+    sky: { name: "Небо", mode: "light", bg: "#f1f6fd", bg2: "#e2ebf8", panel: "#ffffff", lb: "#eaf1fb", text: "#1a2333", muted: "#5f6d85", ink: "30, 48, 84", accent: "#6f8ff0", gold: "#3f8fb8" },
+    vanilla: { name: "Ваниль", mode: "light", bg: "#faf6ee", bg2: "#f0e8d8", panel: "#fffdf8", lb: "#f5efe3", text: "#2b241a", muted: "#776c5a", ink: "72, 56, 30", accent: "#d19a55", gold: "#9a6f37" },
+  };
+  const ACCENTS = [
+    ["#f0a3b1", "Роза"], ["#e8879e", "Пион"], ["#ff6b81", "Малина"], ["#ff8a70", "Коралл"],
+    ["#e0a96d", "Карамель"], ["#d19a55", "Мёд"], ["#e3c07a", "Золото"], ["#7fd6b0", "Мята"],
+    ["#9db4ff", "Небо"], ["#6f8ff0", "Сапфир"], ["#b9a3ff", "Лаванда"],
+  ];
+  const DEFAULT_THEME = { preset: "plum", accent: null, wall: null, dim: 55, blur: false };
+  const HEX = /^#[0-9a-f]{6}$/i;
+  const WALL = /^wallpaper\/[\w-]{1,64}\.jpg$/;
+
+  // Сохранённое значение проверяется заново: в стили попадают только известные темы и цвета.
+  function cleanTheme(json) {
+    let o = null;
+    try { o = JSON.parse(json || "null"); } catch {}
+    if (!o || typeof o !== "object") o = {};
+    return {
+      preset: typeof o.preset === "string" && Object.prototype.hasOwnProperty.call(PRESETS, o.preset) ? o.preset : "plum",
+      accent: typeof o.accent === "string" && HEX.test(o.accent) ? o.accent.toLowerCase() : null,
+      wall: typeof o.wall === "string" && WALL.test(o.wall) ? o.wall : null,
+      dim: typeof o.dim === "number" && Number.isFinite(o.dim) ? Math.min(90, Math.max(0, Math.round(o.dim))) : 55,
+      blur: o.blur === true,
+    };
+  }
+
+  const hexRgb = (hex) => { const n = parseInt(hex.slice(1), 16); return [(n >> 16) & 255, (n >> 8) & 255, n & 255]; };
+  const rgbHex = (c) => "#" + c.map((x) => Math.round(Math.min(255, Math.max(0, x))).toString(16).padStart(2, "0")).join("");
+  const rgbList = (c) => c.map((x) => Math.round(x)).join(", ");
+  function rgbHsl([r, g, b]) {
+    r /= 255; g /= 255; b /= 255;
+    const max = Math.max(r, g, b), min = Math.min(r, g, b), l = (max + min) / 2;
+    if (max === min) return [0, 0, l];
+    const d = max - min;
+    const s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+    const hh = max === r ? (g - b) / d + (g < b ? 6 : 0) : max === g ? (b - r) / d + 2 : (r - g) / d + 4;
+    return [hh * 60, s, l];
+  }
+  function hslRgb([hh, s, l]) {
+    const k = (n) => (n + hh / 30) % 12;
+    const a = s * Math.min(l, 1 - l);
+    const f = (n) => l - a * Math.max(-1, Math.min(k(n) - 3, 9 - k(n), 1));
+    return [f(0) * 255, f(8) * 255, f(4) * 255];
+  }
+  function luminance(c) {
+    const [r, g, b] = c.map((x) => { x /= 255; return x <= 0.03928 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4; });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  }
+  const contrast = (a, b) => { const x = luminance(a), y = luminance(b); return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05); };
+
+  function themeVars(t) {
+    const P = PRESETS[t.preset] || PRESETS.plum;
+    const dark = P.mode === "dark";
+    const accent = t.accent || P.accent;
+    const a = hexRgb(accent);
+    const [hue, sat, lig] = rgbHsl(a);
+    const a2 = !t.accent && P.accent2 ? hexRgb(P.accent2) : hslRgb([hue, sat * 0.92, Math.max(0.12, lig - 0.11)]);
+    const bg = hexRgb(P.bg);
+    // Цвет для текста и значков: делаем светлее или темнее, пока он не будет хорошо читаться на фоне.
+    let ink = a;
+    for (let i = 0, l = lig; i < 16 && contrast(ink, bg) < 4.5; i++) {
+      l = dark ? Math.min(0.95, l + 0.04) : Math.max(0.08, l - 0.04);
+      ink = hslRgb([hue, dark ? sat : Math.min(sat, 0.8), l]);
+    }
+    const mid = a.map((x, i) => (x + a2[i]) / 2);
+    const deep = hslRgb([hue, 0.45, 0.115]);
+    const onAccent = contrast(mid, deep) >= contrast(mid, [255, 255, 255]) ? deep : [255, 255, 255];
+    return {
+      "--bg": P.bg, "--bg-2": P.bg2, "--panel": P.panel, "--lb-bg": P.lb,
+      "--bg-rgb": rgbList(bg), "--panel-rgb": rgbList(hexRgb(P.panel)),
+      "--line": `rgba(${P.ink}, ${dark ? 0.12 : 0.14})`, "--line-2": `rgba(${P.ink}, ${dark ? 0.22 : 0.26})`,
+      "--hi-rgb": dark ? "255, 255, 255" : P.ink,
+      "--field": dark ? "rgba(0, 0, 0, 0.25)" : "rgba(255, 255, 255, 0.85)",
+      "--text": P.text, "--muted": P.muted, "--muted-rgb": rgbList(hexRgb(P.muted)),
+      "--rose": accent, "--rose-2": rgbHex(a2), "--accent-rgb": rgbList(a2),
+      "--accent-ink": rgbHex(ink), "--on-accent": rgbHex(onAccent),
+      "--gold": P.gold, "--gold-rgb": rgbList(hexRgb(P.gold)),
+      "--good": dark ? "#8fd6a8" : "#2f8f5b", "--bad": dark ? "#ff8a8a" : "#c0392b",
+      "--backdrop": dark ? "rgba(8, 4, 7, 0.7)" : "rgba(30, 20, 26, 0.35)",
+      "color-scheme": P.mode,
+    };
+  }
+
+  function applyColors(t, persist) {
+    const vars = themeVars(t);
+    const root = document.documentElement.style;
+    for (const [k, v] of Object.entries(vars)) root.setProperty(k, v);
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute("content", vars["--bg"]);
+    if (persist) ls.set("as-theme-vars", JSON.stringify(vars));
+  }
+
+  const cssUrl = (u) => `url("${String(u).replace(/["\\\n\r]/g, (c) => encodeURIComponent(c))}")`;
+  let wallToken = 0;
+  // Обои показываются только внутри альбома, на экране входа их нет.
+  function applyWall(url, t) {
+    const el = $("wallpaper");
+    const token = ++wallToken;
+    el.style.setProperty("--wall-dim", String(t.dim / 100));
+    el.classList.toggle("blur", !!t.blur);
+    const show = (on) => {
+      el.classList.toggle("on", on);
+      document.body.classList.toggle("has-wall", on);
+    };
+    if (!url || !appOpen) return show(false);
+    if (el.dataset.url === url) return show(true);
+    const img = new Image();
+    img.onload = () => {
+      if (token !== wallToken) return;
+      el.style.backgroundImage = cssUrl(url);
+      el.dataset.url = url;
+      show(true);
+    };
+    img.onerror = () => { if (token === wallToken) show(false); };
+    img.src = url;
+  }
+
+  let savedTheme = { ...DEFAULT_THEME };
+  let wallUrl = "";
+
+  async function showSavedTheme() {
+    applyColors(savedTheme, true);
+    wallUrl = "";
+    if (savedTheme.wall) {
+      try { [wallUrl] = await sign([savedTheme.wall]); } catch (e) { console.error(e); }
+    }
+    applyWall(wallUrl, savedTheme);
+  }
+
+  async function initTheme() {
+    if ($("theme-dialog").open) return;
+    try {
+      const { data, error } = await sb.from("settings").select("value").eq("key", "theme").maybeSingle();
+      if (error) throw error;
+      if ($("theme-dialog").open) return;
+      savedTheme = cleanTheme(data && data.value);
+    } catch (e) {
+      console.error(e);
+      return;
+    }
+    await showSavedTheme();
+  }
+
+  // wd — какие обои поставить: { kind: "saved" } оставить, "none" убрать,
+  // "album" скопировать фото из альбома (path), "file" загрузить новое (blob).
+  async function saveTheme(t, wd) {
+    const next = { preset: t.preset, accent: t.accent, wall: savedTheme.wall, dim: t.dim, blur: !!t.blur };
+    let made = "";
+    if (wd.kind === "none") next.wall = null;
+    else if (wd.kind === "album" || wd.kind === "file") {
+      made = `wallpaper/${crypto.randomUUID()}.jpg`;
+      if (wd.kind === "album") check(await sb.storage.from(BUCKET).copy(wd.path, made));
+      else check(await sb.storage.from(BUCKET).upload(made, wd.blob, { contentType: "image/jpeg", cacheControl: "31536000" }));
+      next.wall = made;
+    }
+    try {
+      check(await sb.from("settings").upsert({ key: "theme", value: JSON.stringify(next), updated_at: new Date().toISOString() }));
+    } catch (e) {
+      if (made) await sb.storage.from(BUCKET).remove([made]);
+      throw e;
+    }
+    const old = savedTheme.wall;
+    savedTheme = next;
+    if (old && old !== next.wall) {
+      sb.storage.from(BUCKET).remove([old]).then(() => { delete urlCache[old]; saveUrlCache(); });
+    }
+    await showSavedTheme();
+  }
+
+  let draft = null;
+  let draftWall = { kind: "none", url: "" };
+  let themeSaved = false;
+  let themeBuilt = false;
+
+  function setDraftWall(w) {
+    const old = draftWall;
+    draftWall = w;
+    if (old.kind === "file" && old.url !== w.url) setTimeout(() => URL.revokeObjectURL(old.url), 3000);
+  }
+
+  function buildThemeDialog() {
+    if (themeBuilt) return;
+    themeBuilt = true;
+    const box = $("theme-presets");
+    for (const [key, P] of Object.entries(PRESETS)) {
+      box.append(h("button", {
+        type: "button", class: "theme-card", role: "radio", "data-key": key,
+        style: `--c-bg:${P.bg};--c-panel:${P.panel};--c-text:${P.text};--c-accent:${P.accent}`,
+        onclick: () => { draft.preset = key; draft.accent = null; previewTheme(); },
+      }, h("span", { class: "tc-dot" }), h("span", { class: "tc-name" }, P.name)));
+    }
+    const sw = $("theme-accents");
+    for (const [color, name] of ACCENTS) {
+      sw.append(h("button", {
+        type: "button", class: "swatch", role: "radio", "data-color": color, "aria-label": name, title: name,
+        style: `--c:${color}`,
+        onclick: () => { draft.accent = color; previewTheme(); },
+      }));
+    }
+    const input = h("input", {
+      type: "color", "aria-label": "Свой цвет",
+      oninput: (e) => { if (HEX.test(e.target.value)) { draft.accent = e.target.value.toLowerCase(); previewTheme(); } },
+    });
+    sw.append(h("label", { class: "swatch custom", title: "Свой цвет" }, input));
+  }
+
+  function renderWallStrip() {
+    const strip = $("wall-strip");
+    strip.textContent = "";
+    for (const p of photos) {
+      strip.append(h("button", {
+        type: "button", class: "wall-thumb", "data-path": p.full_path, "aria-label": "Поставить это фото на обои",
+        onclick: () => pickWallPhoto(p),
+      }, h("img", { src: p.thumbUrl, alt: "", loading: "lazy", decoding: "async" })));
+    }
+    $("wall-strip-wrap").hidden = !photos.length;
+  }
+
+  function renderThemeDialog() {
+    const P = PRESETS[draft.preset];
+    const eff = (draft.accent || P.accent).toLowerCase();
+    for (const b of $("theme-presets").children) b.setAttribute("aria-checked", String(b.dataset.key === draft.preset));
+    let matched = false;
+    for (const b of $("theme-accents").querySelectorAll("[data-color]")) {
+      const on = b.dataset.color === eff;
+      if (on) matched = true;
+      b.setAttribute("aria-checked", String(on));
+    }
+    const custom = $("theme-accents").querySelector(".custom");
+    custom.classList.toggle("on", !matched);
+    custom.style.setProperty("--c", eff);
+    custom.querySelector("input").value = eff;
+    const none = draftWall.kind === "none";
+    const pv = $("wall-preview");
+    pv.classList.toggle("has", !none && !!draftWall.url);
+    pv.style.backgroundImage = !none && draftWall.url ? cssUrl(draftWall.url) : "";
+    $("wall-remove").disabled = none;
+    for (const b of $("wall-strip").children) b.classList.toggle("on", draftWall.kind === "album" && b.dataset.path === draftWall.path);
+    $("wall-dim").value = String(draft.dim);
+    $("wall-dim-out").textContent = `${draft.dim}%`;
+    $("wall-blur").checked = draft.blur;
+    $("wall-dim").disabled = none;
+    $("wall-blur").disabled = none;
+  }
+
+  function previewTheme() {
+    applyColors(draft, false);
+    applyWall(draftWall.kind === "none" ? "" : draftWall.url, draft);
+    renderThemeDialog();
+  }
+
+  function openThemeDialog() {
+    if (!me || !me.couple) return;
+    buildThemeDialog();
+    draft = { preset: savedTheme.preset, accent: savedTheme.accent, dim: savedTheme.dim, blur: savedTheme.blur };
+    setDraftWall(savedTheme.wall ? { kind: "saved", url: wallUrl } : { kind: "none", url: "" });
+    themeSaved = false;
+    $("theme-error").textContent = "";
+    renderWallStrip();
+    renderThemeDialog();
+    setMusicOpen(false);
+    window.scrollTo(0, 0);
+    $("theme-dialog").showModal();
+  }
+
+  async function pickWallFile(file) {
+    $("theme-error").textContent = "";
+    $("wall-upload").disabled = true;
+    try {
+      const src = await decode(file);
+      const out = await resize(src, 2400, 0.86);
+      if (src.close) src.close();
+      setDraftWall({ kind: "file", blob: out.blob, url: URL.createObjectURL(out.blob) });
+      previewTheme();
+    } catch (e) {
+      console.error(e);
+      $("theme-error").textContent = "Не получилось открыть это фото. Попробуйте другое.";
+    } finally {
+      $("wall-upload").disabled = false;
+    }
+  }
+
+  async function pickWallPhoto(p) {
+    $("theme-error").textContent = "";
+    try {
+      const [url] = await sign([p.full_path]);
+      setDraftWall({ kind: "album", path: p.full_path, url });
+      previewTheme();
+    } catch (e) {
+      console.error(e);
+      $("theme-error").textContent = "Не получилось открыть фото.";
+    }
+  }
+
+  function resetDraft() {
+    draft = { preset: DEFAULT_THEME.preset, accent: null, dim: DEFAULT_THEME.dim, blur: false };
+    setDraftWall({ kind: "none", url: "" });
+    previewTheme();
+  }
+
+  async function submitTheme(e) {
+    e.preventDefault();
+    const btn = $("theme-save");
+    btn.disabled = true;
+    $("theme-error").textContent = "";
+    try {
+      await saveTheme(draft, draftWall);
+      themeSaved = true;
+      $("theme-dialog").close();
+      toast("Оформление сохранено ✨");
+    } catch (err) {
+      console.error(err);
+      $("theme-error").textContent = "Не получилось сохранить. Проверьте интернет и попробуйте ещё раз.";
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  // Закрыли без сохранения — возвращаем то, что было.
+  function onThemeClose() {
+    if (!themeSaved) {
+      applyColors(savedTheme, false);
+      applyWall(wallUrl, savedTheme);
+    }
+    setDraftWall({ kind: "none", url: "" });
+    draft = null;
+  }
+
+  async function photoToWallpaper() {
+    const p = photos[lb];
+    if (!p || !me.couple) return;
+    if (!confirm("Поставить это фото на обои сайта? Их увидят все, кто заходит в альбом.")) return;
+    $("lb-wall").disabled = true;
+    toast("Ставлю фото на обои…", 0);
+    try {
+      await saveTheme(savedTheme, { kind: "album", path: p.full_path });
+      toast("Готово: фото теперь на обоях ✨");
+    } catch (e) {
+      console.error(e);
+      toast("Не получилось поставить обои");
+    } finally {
+      $("lb-wall").disabled = false;
+    }
   }
 
   /* ---------- floating hearts on the gate ---------- */
@@ -1164,15 +1714,39 @@
       else if (e.key === "ArrowRight") step(1);
     });
 
-    // Нажали на плеер песни фото — выгружаем общий плеер, чтобы песни не играли вместе.
-    window.addEventListener("blur", () => setTimeout(() => {
-      const a = document.activeElement;
-      if (a && a.tagName === "IFRAME" && $("lb-music").contains(a)) suspendMain();
-    }, 0));
+    // Браузеры включают звук только после нажатия на страницу. Если музыка ещё ни разу
+    // не заиграла, первое нажатие где угодно на сайте её включает.
+    const kick = () => setTimeout(() => {
+      if (musicStarted || !musicOn || !appOpen) return;
+      const d = activeDeck();
+      if (d.song && !d.failed && !deckBusy(d)) deckPlay(d);
+    }, 0);
+    document.addEventListener("click", kick, true);
+    document.addEventListener("keydown", kick, true);
 
     $("music-toggle").addEventListener("click", () => setMusicOpen(!$("music").classList.contains("open")));
     $("music-change").addEventListener("click", () => openMusicDialog("main"));
     $("music-change-2").addEventListener("click", () => openMusicDialog("main"));
+    $("music-add").addEventListener("click", () => openMusicDialog("main"));
+    $("lbm-change").addEventListener("click", () => openMusicDialog("photo"));
+    $("lbm-add").addEventListener("click", () => openMusicDialog("photo"));
+
+    $("theme-btn").addEventListener("click", openThemeDialog);
+    $("theme-btn-2").addEventListener("click", openThemeDialog);
+    $("theme-form").addEventListener("submit", submitTheme);
+    $("theme-cancel").addEventListener("click", () => $("theme-dialog").close());
+    $("theme-dialog").addEventListener("close", onThemeClose);
+    $("theme-reset").addEventListener("click", resetDraft);
+    $("wall-upload").addEventListener("click", () => $("wall-input").click());
+    $("wall-input").addEventListener("change", (e) => {
+      const f = e.target.files && e.target.files[0];
+      e.target.value = "";
+      if (f) pickWallFile(f);
+    });
+    $("wall-remove").addEventListener("click", () => { setDraftWall({ kind: "none", url: "" }); previewTheme(); });
+    $("wall-dim").addEventListener("input", (e) => { draft.dim = +e.target.value; previewTheme(); });
+    $("wall-blur").addEventListener("change", (e) => { draft.blur = e.target.checked; previewTheme(); });
+    $("lb-wall").addEventListener("click", photoToWallpaper);
     $("music-form").addEventListener("submit", saveMusic);
     $("music-cancel").addEventListener("click", () => $("music-dialog").close());
     $("music-remove").addEventListener("click", () => musicAction(null, "Песня убрана"));
@@ -1203,7 +1777,10 @@
 
     // Вернулись на вкладку — подтягиваем новые фото, лайки и комментарии
     document.addEventListener("visibilitychange", () => {
-      if (document.visibilityState === "visible" && appOpen && lb < 0 && !uploading && Date.now() - lastLoad > 30000) loadPhotos();
+      if (document.visibilityState === "visible" && appOpen && lb < 0 && !uploading && Date.now() - lastLoad > 30000) {
+        loadPhotos();
+        initTheme();
+      }
     });
   }
 
