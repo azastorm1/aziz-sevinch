@@ -1364,17 +1364,22 @@
     if (err.network) return { text: "Нет связи с YouTube. Проверьте интернет и попробуйте ещё раз." };
     if (has("quotaExceeded", "dailyLimitExceeded", "rateLimitExceeded", "RATE_LIMIT_EXCEEDED", "youtube.quota"))
       return { quota: true, text: "На сегодня поиск закончился: у YouTube дневной лимит. Завтра снова заработает, а пока можно вставить ссылку." };
+    const wait = "Изменения в Google начинают работать через несколько минут.";
     if (has("API_KEY_INVALID", "keyInvalid", "API_KEY_EXPIRED"))
-      return { key: true, text: "Ключ не подошёл. Проверьте, что скопировали его целиком." };
+      return { key: true, text: "Ключ не подошёл. Проверьте, что скопировали его целиком. Если ключ только что создан, подождите пару минут." };
     if (has("SERVICE_DISABLED", "accessNotConfigured"))
-      return { key: true, text: "В Google Cloud не включён YouTube Data API v3. Включите его и через пару минут попробуйте снова." };
-    if (has("API_KEY_HTTP_REFERRER_BLOCKED"))
-      return { key: true, text: `Ключ не разрешён для этого сайта. В его настройках добавьте ${location.origin}/*` };
+      return { key: true, text: `В Google Cloud не включён YouTube Data API v3 — нажмите там «Включить».\n${wait}` };
+    if (has("API_KEY_HTTP_REFERRER_BLOCKED", "ipRefererBlocked"))
+      return { key: true, text: `Ключ не разрешён для этого сайта. В настройках ключа, в «Веб-сайтах», должен быть адрес ${location.origin}/*\n${wait}` };
+    if (has("API_KEY_ANDROID_APP_BLOCKED", "API_KEY_IOS_APP_BLOCKED", "API_KEY_IP_ADDRESS_BLOCKED"))
+      return { key: true, text: `В настройках ключа выбрано не то ограничение. В «Ограничениях для приложений» нужно выбрать «Веб-сайты» и добавить ${location.origin}/*\n${wait}` };
     if (has("API_KEY_SERVICE_BLOCKED"))
-      return { key: true, text: "В ограничениях ключа не выбран YouTube Data API v3." };
+      return { key: true, text: `В «Ограничениях API» у ключа не выбран YouTube Data API v3.\n${wait}` };
+    // Незнакомая ошибка — показываем, что ответил Google, чтобы было понятно, что чинить.
+    const said = String(err.message || "").replace(/<[^>]*>/g, "").slice(0, 200);
     if ([400, 401, 403].includes(err.status))
-      return { key: true, text: "YouTube не принял ключ. Проверьте его в Google Cloud." };
-    return { text: "Не получилось найти. Попробуйте ещё раз." };
+      return { key: true, text: `YouTube не принял ключ. Ответ Google: «${said || "ошибка " + err.status}»` };
+    return { text: `Не получилось найти. Попробуйте ещё раз.${said ? ` (${said})` : ""}` };
   }
 
   async function loadYtKey() {
