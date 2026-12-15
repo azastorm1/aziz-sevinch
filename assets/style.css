@@ -67,27 +67,31 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
   color: var(--accent-ink);
 }
 
-/* Подпись в левом верхнем углу */
+/* Подпись в левом верхнем углу. Своя плашка под текстом: подпись читается на любых обоях и в любой теме. */
 .signature {
   position: absolute;
   top: calc(12px + env(safe-area-inset-top));
-  left: 16px;
+  left: 14px;
   z-index: 55;
-  max-width: calc(100vw - 36px);
-  padding: 0 4px 4px 0;
-  font-family: "Great Vibes", "Cormorant Garamond", cursive;
-  font-size: 20px;
-  line-height: 1.15;
-  background: linear-gradient(120deg, var(--gold) 10%, var(--accent-ink) 90%);
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
-  filter: drop-shadow(0 2px 14px rgba(var(--gold-rgb), 0.35));
+  padding: 5px 12px;
+  border: 1px solid var(--line-2);
+  border-radius: 999px;
+  background: rgba(var(--panel-rgb), 0.9);
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
+  box-shadow: 0 4px 14px -6px rgba(0, 0, 0, 0.45);
+  color: var(--text);
+  font-family: var(--sans);
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  line-height: 1.2;
+  white-space: nowrap;
   pointer-events: none;
   user-select: none;
 }
 .no-scroll .signature { visibility: hidden; }
-@media (min-width: 720px) { .signature { top: 16px; left: 22px; font-size: 22px; } }
+@media (min-width: 720px) { .signature { top: 16px; left: 20px; font-size: 14px; } }
 
 /* ---------- buttons ---------- */
 
