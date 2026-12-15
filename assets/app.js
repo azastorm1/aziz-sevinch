@@ -3,7 +3,6 @@
 
   const CFG = window.SITE_CONFIG || {};
   const SALT = "aziz-sevinch";
-  const ITERATIONS = 150000;
   const COUPLE = CFG.couple || {};
   const ADDED = { "Азиз": "добавил", "Севинч": "добавила" };
   const BUCKET = "photos";
@@ -30,6 +29,8 @@
     note: '<path d="M9 18V5l11-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="17" cy="16" r="3"/>',
     close: '<path d="M6 6l12 12M18 6L6 18"/>',
     check: '<path d="M5 12.5l4.5 4.5L19 7.5"/>',
+    play: '<path d="M8 5.5v13l11-6.5z"/>',
+    lock: '<rect x="5" y="11" width="14" height="9.5" rx="2"/><path d="M8.5 11V8a3.5 3.5 0 0 1 7 0v3"/>',
   };
   function icon(name) {
     const s = document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -42,12 +43,6 @@
   const enc = new TextEncoder();
   const hex = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
   const sha = async (s) => hex(await crypto.subtle.digest("SHA-256", enc.encode(s)));
-  async function pbkdf2(s, salt) {
-    const key = await crypto.subtle.importKey("raw", enc.encode(s), "PBKDF2", false, ["deriveBits"]);
-    const bits = await crypto.subtle.deriveBits(
-      { name: "PBKDF2", hash: "SHA-256", salt: enc.encode(salt), iterations: ITERATIONS }, key, 256);
-    return hex(bits);
-  }
   const norm = (s) => s.trim().toLowerCase().replace(/ё/g, "е").replace(/\s+/g, " ");
 
   function parseDate(s) {
@@ -138,45 +133,38 @@
   }
   async function sign(paths) {
     const now = Date.now();
-    const need = paths.filter((p) => !(urlCache[p] && urlCache[p].exp > now + 3600e3));
+    const need = [...new Set(paths.filter((p) => p && !(urlCache[p] && urlCache[p].exp > now + 3600e3)))];
     if (need.length) {
       const { data, error } = await sb.storage.from(BUCKET).createSignedUrls(need, TTL);
       if (error) throw error;
       for (const r of data) if (r.signedUrl) urlCache[r.path] = { url: r.signedUrl, exp: now + TTL * 1000 };
       saveUrlCache();
     }
-    return paths.map((p) => (urlCache[p] ? urlCache[p].url : ""));
+    return paths.map((p) => (p && urlCache[p] ? urlCache[p].url : ""));
   }
 
   /* ---------- state ---------- */
 
   let me = null; // { id, name, couple }
-  let photos = [];
+  let photos = [];   // то, что показано на открытой вкладке
+  let allItems = []; // все фото и видео, которые этому человеку можно видеть
+  let view = "photos"; // вкладка: "photos", "videos" или "private"
+  let closeOk = false; // можно в «Приватное»: Азиз, Севинч или гость, ответивший на вопросы
+  let videoPlaying = false;
   const people = new Map(); // user_id → { name, email }; читать могут только Азиз и Севинч
   let lastLoad = 0;
   let appOpen = false;
 
-  /* ---------- gate: everyone answers the questions ---------- */
+  /* ---------- gate: guests by name, admins by password ---------- */
 
-  // Вход. Гость пишет имя, Азиз и Севинч нажимают «Мы Азиз и Севинч». Дальше все отвечают на вопросы:
-  // на каждый одна попытка, неверный ответ выкидывает в начало. Азиз и Севинч в конце вводят пароль
-  // админов. Из него получается пароль их аккаунта в Supabase, поэтому проверяет его сервер,
-  // а в коде сайта его нет.
+  // Гость пишет имя и сразу попадает в альбом. Азиз и Севинч нажимают «Мы Азиз и Севинч»
+  // и вводят пароль админов (одна попытка). Из пароля получается пароль их аккаунта
+  // в Supabase, поэтому проверяет его сервер, а в коде сайта его нет.
   const QUIZ = CFG.quiz || [];
-  const answers = {};
   const YES = ["Верно! ❤️", "Правильно 😍", "Да! 🥰", "Конечно 💞"];
-  const WRONG = "Неправильно 💔";
-  const KICKED = "Неправильный ответ 💔 Вход закрыт — начните сначала.";
-  let gateMode = "guest"; // "guest" или "couple"
-  let guestName = "";
 
-  function gateScreen(quizStep) {
-    const steps = $("steps");
-    steps.hidden = quizStep == null;
-    steps.textContent = "";
-    if (quizStep != null) {
-      QUIZ.forEach((_, i) => steps.append(h("span", { class: i < quizStep ? "done" : i === quizStep ? "on" : "" })));
-    }
+  function gateScreen() {
+    $("steps").hidden = true;
     const box = $("gate-body");
     box.textContent = "";
     return box;
@@ -187,8 +175,8 @@
     el.className = "mood " + (kind || "");
   }
 
-  function shake() {
-    const card = $("gate-card");
+  function shake(id = "gate-card") {
+    const card = $(id);
     card.classList.remove("shake");
     void card.offsetWidth;
     card.classList.add("shake");
@@ -198,30 +186,19 @@
     try { return JSON.parse(ls.get("as-guest") || "null"); } catch { return null; }
   }
 
-  function clearAnswers() {
-    for (const k of Object.keys(answers)) delete answers[k];
-  }
-
-  // Неверный ответ или пароль: показываем ошибку и через секунду возвращаем в начало
   let kickTimer = 0;
-  function kickOut(note) {
-    clearAnswers();
-    clearTimeout(kickTimer);
-    kickTimer = setTimeout(() => showWelcome(note), 1200);
-  }
-
   function showWelcome(note) {
     clearTimeout(kickTimer);
-    clearAnswers();
-    const box = gateScreen(null);
+    const box = gateScreen();
     const saved = savedGuest() || {};
-    const name = h("input", { type: "text", autocomplete: "name", maxLength: 40, placeholder: "Как вас зовут", value: guestName || saved.name || "" });
+    const name = h("input", { type: "text", autocomplete: "name", maxLength: 40, placeholder: "Как вас зовут", value: saved.name || "" });
     const mood = h("p", { class: "mood", role: "status" });
+    const btn = h("button", { type: "submit", class: "btn btn-primary btn-wide" }, "Войти в альбом");
     const form = h("form", { class: "guest-form", novalidate: true },
       h("label", { class: "field" }, h("span", {}, "Имя"), name),
-      h("button", { type: "submit", class: "btn btn-primary btn-wide" }, "Дальше →"));
+      btn);
     name.addEventListener("input", () => name.classList.remove("bad"));
-    form.addEventListener("submit", (e) => {
+    form.addEventListener("submit", async (e) => {
       e.preventDefault();
       const n = name.value.trim().replace(/\s+/g, " ");
       name.classList.toggle("bad", !n);
@@ -230,28 +207,28 @@
         shake();
         return;
       }
-      startQuiz("guest", n);
+      btn.disabled = true;
+      setMood(mood, "Входим…");
+      try {
+        await guestLogin(n);
+        ls.set("as-guest", JSON.stringify({ name: n }));
+        await enterApp();
+      } catch (err) {
+        console.error(err);
+        btn.disabled = false;
+        setMood(mood, "Не получилось войти. Проверьте интернет и попробуйте ещё раз.", "no");
+      }
     });
-    const count = QUIZ.length;
     box.append(
       h("h2", {}, "Добро пожаловать в наш альбом"),
-      h("p", { class: "sub" }, count
-        ? `Представьтесь и ответьте на ${count} ${plural(count, "вопрос", "вопроса", "вопросов")} о нас. На каждый — одна попытка.`
-        : "Представьтесь, чтобы ставить лайки и писать комментарии"),
+      h("p", { class: "sub" }, "Представьтесь, чтобы ставить лайки и писать комментарии"),
       form, mood,
-      h("button", { type: "button", class: "link gate-switch", onclick: () => startQuiz("couple") }, "Мы Азиз и Севинч →"),
+      h("button", { type: "button", class: "link gate-switch", onclick: () => showAdmin() }, "Мы Азиз и Севинч →"),
     );
     if (note) {
       setMood(mood, note, "no");
       shake();
     }
-  }
-
-  function startQuiz(mode, name) {
-    gateMode = mode;
-    if (name) guestName = name;
-    clearAnswers();
-    showQuestion(0);
   }
 
   async function guestLogin(name) {
@@ -271,142 +248,21 @@
     }));
   }
 
-  function showQuestion(i) {
-    if (i >= QUIZ.length) return afterQuiz();
-    const q = QUIZ[i];
-    const box = gateScreen(i);
-    box.append(h("p", { class: "q-num" }, `Вопрос ${i + 1} из ${QUIZ.length}`), h("h2", {}, q.text));
-    const mood = h("p", { class: "mood", role: "status" });
-    const back = h("button", { type: "button", class: "link gate-switch", onclick: () => showWelcome() }, "← Назад");
-
-    if (q.dates) {
-      const inputs = q.dates.map((name) => {
-        const input = h("input", {
-          type: "text", inputMode: "numeric", autocomplete: "off", maxLength: 10,
-          placeholder: "ДД.ММ.ГГГГ", oninput: maskDate,
-          onblur: () => { const p = parseDate(input.value); if (p) input.value = p; },
-        });
-        return { name, input };
-      });
-      const form = h("form", { class: "dates", novalidate: true },
-        inputs.map(({ name, input }) => h("label", { class: "date-field" }, h("span", {}, name), input)),
-        h("button", { type: "submit", class: "btn btn-primary btn-wide" }, "Проверить"),
-      );
-      form.addEventListener("submit", async (e) => {
-        e.preventDefault();
-        const btn = form.querySelector("button");
-        if (btn.disabled) return;
-        let bad = false;
-        const vals = inputs.map(({ input }) => {
-          const p = parseDate(input.value);
-          input.classList.toggle("bad", !p);
-          if (!p) bad = true;
-          return p;
-        });
-        // опечатка в формате — не ответ, её можно исправить
-        if (bad) { setMood(mood, "Напишите дату так: 31.12.2000", "no"); shake(); return; }
-        btn.disabled = true;
-        inputs.forEach(({ input }) => { input.readOnly = true; });
-        setMood(mood, "Проверяю…");
-        const joined = vals.join("|");
-        const ok = (await pbkdf2(joined, `${SALT}:${q.id}`)) === q.hash;
-        if (!ok) {
-          inputs.forEach(({ input }) => input.classList.add("bad"));
-          setMood(mood, WRONG, "no");
-          shake();
-          kickOut(KICKED);
-          return;
-        }
-        inputs.forEach(({ input }) => { input.classList.remove("bad"); input.classList.add("good"); });
-        answers[q.id] = joined;
-        setMood(mood, pick(YES), "yes");
-        await wait(800);
-        showQuestion(i + 1);
-      });
-      box.append(form, mood, back);
-      setTimeout(() => inputs[0].input.focus({ preventScroll: true }), 50);
-      return;
-    }
-
-    const list = h("div", { class: "options" });
-    q.options.forEach((text, n) => {
-      const btn = h("button", { type: "button", class: "option" },
-        h("span", { class: "opt-mark" }, String(n + 1)), h("span", {}, text));
-      btn.addEventListener("click", async () => {
-        if (list.dataset.busy) return;
-        list.dataset.busy = "1";
-        const ok = (await sha(`${SALT}:${q.id}:${norm(text)}`)) === q.hash;
-        if (ok) {
-          btn.classList.add("good");
-          answers[q.id] = norm(text);
-          setMood(mood, pick(YES), "yes");
-          await wait(750);
-          showQuestion(i + 1);
-        } else {
-          // одна попытка: после неверного ответа — снова в начало
-          btn.classList.add("bad");
-          for (const b of list.children) b.disabled = true;
-          setMood(mood, WRONG, "no");
-          shake();
-          kickOut(KICKED);
-        }
-      });
-      list.append(btn);
-    });
-    box.append(list, mood, back);
-  }
-
-  // Точки в дате ставятся сами, если вводить только цифры: 01022003 → 01.02.2003
-  function maskDate(e) {
-    const el = e.target;
-    el.classList.remove("bad");
-    if (e.inputType && e.inputType.startsWith("delete")) return;
-    const v = el.value;
-    if (!/^[\d.]*$/.test(v)) return;
-    for (let k = 0; k < v.length; k++) if (v[k] === "." && k !== 2 && k !== 5) return;
-    const d = v.replace(/\D/g, "").slice(0, 8);
-    let out = d.slice(0, 2);
-    if (d.length > 2) out += "." + d.slice(2, 4);
-    if (d.length > 4) out += "." + d.slice(4);
-    if (v.endsWith(".") && (d.length === 2 || d.length === 4)) out += ".";
-    if (out !== v) el.value = out;
-  }
-
-  async function afterQuiz() {
-    if (gateMode === "guest") return enterAsGuest();
-    const session = await currentSession().catch(() => null);
-    const known = session && coupleName(session.user.email);
-    if (known) return askPassword(known);
-    const box = gateScreen(QUIZ.length);
-    box.append(
-      h("p", { class: "q-num" }, "Все ответы верные"),
-      h("h2", {}, "Это точно вы ❤️ А кто сейчас заходит?"),
-      h("div", { class: "options two" },
-        Object.keys(COUPLE).map((name) => h("button", {
-          type: "button", class: "option center", onclick: () => askPassword(name),
-        }, name))),
-    );
-  }
-
-  async function enterAsGuest() {
-    const box = gateScreen(QUIZ.length);
-    const status = h("p", { class: "mood" }, "Входим…");
-    box.append(h("p", { class: "q-num" }, "Все ответы верные"), h("h2", {}, `Добро пожаловать, ${guestName} ❤️`), status);
-    try {
-      await guestLogin(guestName);
-      ls.set("as-guest", JSON.stringify({ name: guestName }));
-      ls.set("as-quiz", "1");
-      await enterApp();
-    } catch (err) {
-      console.error(err);
-      setMood(status, "Не получилось войти. Проверьте интернет и попробуйте ещё раз.", "no");
-      box.append(h("button", { type: "button", class: "btn btn-primary btn-wide", onclick: () => enterAsGuest() }, "Попробовать ещё раз"));
-    }
-  }
-
-  // Последний шаг для Азиза и Севинч — пароль админов. Тоже одна попытка.
-  function askPassword(name) {
-    const box = gateScreen(QUIZ.length);
+  // Вход админов: только пароль. known — уже вошедший на этом устройстве (Азиз или Севинч).
+  function showAdmin(known) {
+    clearTimeout(kickTimer);
+    const box = gateScreen();
+    const names = Object.keys(COUPLE);
+    let who = known || (names.includes(ls.get("as-who")) ? ls.get("as-who") : "");
+    const whoBtns = names.map((n) => h("button", {
+      type: "button", class: "who-btn", "aria-pressed": String(n === who),
+      onclick: () => {
+        who = n;
+        for (const b of whoBtns) b.setAttribute("aria-pressed", String(b.textContent === n));
+        mood.textContent = "";
+        input.focus({ preventScroll: true });
+      },
+    }, n));
     const input = h("input", {
       type: "password", autocomplete: "current-password", autocapitalize: "off",
       maxLength: 100, placeholder: "Пароль", "aria-label": "Пароль админов",
@@ -421,13 +277,19 @@
     const btn = h("button", { type: "submit", class: "btn btn-primary btn-wide" }, "Войти");
     const mood = h("p", { class: "mood", role: "status" });
     const form = h("form", { class: "guest-form", novalidate: true },
-      h("div", { class: "field pw-field" }, h("span", {}, "Пароль админов"), h("div", { class: "pw-wrap" }, input, eye)),
+      known ? null : h("div", { class: "who", role: "group", "aria-label": "Кто заходит" }, whoBtns),
+      h("div", { class: "field" }, h("span", {}, "Пароль админов"), h("div", { class: "pw-wrap" }, input, eye)),
       btn);
     input.addEventListener("input", () => input.classList.remove("bad"));
     form.addEventListener("submit", async (e) => {
       e.preventDefault();
       if (btn.disabled) return;
       const pw = input.value.trim();
+      if (!who) {
+        setMood(mood, "Выберите, кто заходит", "no");
+        shake();
+        return;
+      }
       if (!pw) {
         input.classList.add("bad");
         setMood(mood, "Введите пароль", "no");
@@ -438,14 +300,15 @@
       input.readOnly = true;
       setMood(mood, "Проверяю…");
       try {
-        await enterAsCouple(name, pw);
+        await enterAsCouple(who, pw);
       } catch (err) {
         console.error(err);
         if (err && (err.code === "invalid_credentials" || /invalid login credentials/i.test(err.message || ""))) {
+          // одна попытка: неверный пароль — обратно на первый экран
           input.classList.add("bad");
           setMood(mood, "Неверный пароль 💔", "no");
           shake();
-          kickOut("Неверный пароль 💔 Вход закрыт — начните сначала.");
+          kickTimer = setTimeout(() => showWelcome("Неверный пароль 💔 Вход закрыт."), 1200);
           return;
         }
         btn.disabled = false;
@@ -456,19 +319,19 @@
       }
     });
     box.append(
-      h("p", { class: "q-num" }, "Последний шаг"),
-      h("h2", {}, `Привет, ${name} ❤️`),
-      h("p", { class: "sub" }, "Введите пароль админов. Попытка одна."),
+      h("h2", {}, known ? `Привет, ${known} ❤️` : "Вход для админов"),
+      h("p", { class: "sub" }, "Введите пароль. Попытка одна."),
       form, mood,
       h("button", { type: "button", class: "link gate-switch", onclick: () => showWelcome() }, "← Назад"),
     );
-    setTimeout(() => input.focus({ preventScroll: true }), 50);
+    setTimeout(() => (who ? input : whoBtns[0]).focus({ preventScroll: true }), 50);
   }
 
   async function enterAsCouple(name, pw) {
     const password = await sha(`${SALT}:admin:${pw}`);
     const { data, error } = await sb.auth.signInWithPassword({ email: COUPLE[name], password });
     if (error) throw error;
+    ls.set("as-who", name);
     check(await sb.from("people").upsert({
       user_id: data.user.id, name, email: COUPLE[name], last_seen: new Date().toISOString(),
     }));
@@ -507,6 +370,10 @@
     $("theme-btn").hidden = !me.couple;
     $("theme-btn-2").hidden = !me.couple;
     $("me-line").textContent = `Вы вошли как ${me.name}`;
+    view = "photos";
+    closeOk = me.couple;
+    renderTabs();
+    if (!me.couple) loadCloseState();
     renderTogether();
     initTheme();
     initMusic();
@@ -542,6 +409,7 @@
       id: r.id, full_path: r.full_path, thumb_path: r.thumb_path,
       caption: r.caption || "", author: r.author || "", music: r.music || null,
       width: r.width, height: r.height, created_at: r.created_at, thumbUrl,
+      kind: r.kind === "video" ? "video" : "photo", private: !!r.private, duration: r.duration || 0,
       likeCount: (r.likes && r.likes[0] && r.likes[0].count) || 0,
       commentCount: (r.comments && r.comments[0] && r.comments[0].count) || 0,
     };
@@ -549,18 +417,18 @@
 
   async function loadPhotos() {
     const g = $("gallery");
-    if (!photos.length) {
+    if (!allItems.length) {
       g.textContent = "";
-      g.append(h("p", { class: "loading" }, "Загружаю наши фото…"));
+      g.append(h("p", { class: "loading" }, "Загружаю…"));
     }
     try {
       const { data, error } = await sb.from("photos")
         .select("*, likes(count), comments(count)").order("created_at", { ascending: false });
       if (error) throw error;
       const thumbs = await sign(data.map((r) => r.thumb_path));
-      photos = data.map((r, i) => toPhoto(r, thumbs[i]));
+      allItems = data.map((r, i) => toPhoto(r, thumbs[i]));
       lastLoad = Date.now();
-      renderGallery();
+      refreshView();
     } catch (e) {
       console.error(e);
       if (!(await currentSession().catch(() => null))) return relock();
@@ -571,17 +439,57 @@
     }
   }
 
+  const viewOf = (p) => (p.private ? "private" : p.kind === "video" ? "videos" : "photos");
+  const fmtDur = (t) => `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, "0")}`;
+
+  function refreshView() {
+    photos = allItems.filter((p) => viewOf(p) === view);
+    renderGallery();
+  }
+
+  // Вкладки «Фото», «Видео» и «Приватное». В приватное пускают Азиза, Севинч
+  // и тех, кто ответил на вопросы «Насколько вы близки к нам?»
+  function setView(v) {
+    if (v === "private" && !closeOk) { openCloseQuiz(); return; }
+    view = v;
+    renderTabs();
+    refreshView();
+    const bar = document.querySelector(".toolbar");
+    if (bar && window.scrollY > bar.offsetTop) window.scrollTo({ top: bar.offsetTop, behavior: "smooth" });
+  }
+
+  function renderTabs() {
+    for (const b of document.querySelectorAll("#tabs .tab")) {
+      const on = b.dataset.view === view;
+      b.classList.toggle("on", on);
+      b.setAttribute("aria-selected", String(on));
+    }
+    $("tab-private").hidden = !closeOk;
+    const priv = view === "private";
+    document.body.classList.toggle("in-private", priv);
+    $("hero-eyebrow").textContent = priv ? "только для близких 🔒" : "наш маленький альбом";
+    $("close-btn").hidden = priv;
+    $("close-btn").textContent = closeOk ? "🔒 Наши приватные фото" : "Насколько вы близки к нам? 💞";
+  }
+
+  const EMPTY = {
+    photos: ["Загрузите первое совместное фото — оно сразу появится у вас обоих.", "Добавить фото", "photo", "Скоро здесь появятся наши фото ❤️"],
+    videos: ["Добавьте первое видео (до 50 МБ — это примерно минута).", "Добавить видео", "video", "Скоро здесь появятся наши видео ❤️"],
+    private: ["Фото и видео отсюда видят только те, кто ответил на вопросы о вас.", "Загрузить в приват", "private", "Скоро здесь появится что-то особенное ❤️"],
+  };
+
   function renderGallery() {
     const g = $("gallery");
     g.textContent = "";
-    $("count").textContent = photos.length ? `${photos.length} фото` : "";
-    if (!photos.length) {
+    const n = photos.length;
+    $("count").textContent = !n ? "" : view === "videos" ? `${n} видео` : view === "private" ? `${n} в привате` : `${n} фото`;
+    if (!n) {
+      const e = EMPTY[view];
       g.append(h("div", { class: "empty" },
         h("p", { class: "empty-title" }, "Здесь пока пусто"),
         me.couple
-          ? [h("p", {}, "Загрузите первое совместное фото — оно сразу появится у вас обоих."),
-            h("button", { type: "button", class: "btn btn-primary", onclick: pickFiles }, "Добавить фото")]
-          : h("p", {}, "Скоро здесь появятся наши фото ❤️")));
+          ? [h("p", {}, e[0]), h("button", { type: "button", class: "btn btn-primary", onclick: () => pickFiles(e[2]) }, e[1])]
+          : h("p", {}, e[3])));
       return;
     }
     let group = null;
@@ -596,16 +504,21 @@
         group = h("div", { class: "grid" });
         g.append(group);
       }
-      const img = h("img", { src: p.thumbUrl, alt: p.caption || "Наше фото", loading: "lazy", decoding: "async" });
-      if (p.width && p.height) { img.width = p.width; img.height = p.height; }
+      const video = p.kind === "video";
+      let media;
+      if (p.thumbUrl) {
+        media = h("img", { src: p.thumbUrl, alt: p.caption || (video ? "Наше видео" : "Наше фото"), loading: "lazy", decoding: "async" });
+        if (p.width && p.height) { media.width = p.width; media.height = p.height; }
+      } else media = h("span", { class: "tile-ph" });
       const stats = [];
       if (p.likeCount) stats.push(h("span", { class: "st-heart" }, icon("heart"), String(p.likeCount)));
       if (p.commentCount) stats.push(h("span", {}, icon("comment"), String(p.commentCount)));
-      if (storedMusic(p.music)) stats.push(h("span", { title: "У фото есть песня" }, icon("note")));
+      if (!video && storedMusic(p.music)) stats.push(h("span", { title: "У фото есть песня" }, icon("note")));
       const foot = p.caption || stats.length
         ? h("span", { class: "tile-foot" }, h("span", { class: "tile-cap" }, p.caption), stats.length ? h("span", { class: "tile-stats" }, stats) : null)
         : null;
-      group.append(h("button", { type: "button", class: "tile", onclick: () => openLightbox(i) }, img, foot));
+      const play = video ? h("span", { class: "tile-play" }, icon("play"), p.duration ? h("span", {}, fmtDur(p.duration)) : null) : null;
+      group.append(h("button", { type: "button", class: "tile" + (video ? " is-video" : ""), onclick: () => openLightbox(i) }, media, play, foot));
     });
   }
 
@@ -616,7 +529,25 @@
 
   /* ---------- upload (only the couple) ---------- */
 
-  function pickFiles() { $("file-input").click(); }
+  // Что загружаем: photo — фото для всех, video — видео для всех, private — фото или видео в приват,
+  // auto — перетащили файлы на страницу.
+  let pickTarget = "photo";
+  function pickFiles(target = "photo") {
+    pickTarget = target;
+    toggleAddMenu(false);
+    const input = $("file-input");
+    input.accept = target === "photo" ? "image/*" : target === "video" ? "video/*" : "image/*,video/*";
+    input.click();
+  }
+
+  function toggleAddMenu(open) {
+    const m = $("add-menu");
+    const show = open == null ? m.hidden : open;
+    m.hidden = !show;
+    $("add-btn").setAttribute("aria-expanded", String(show));
+    // плеер песни в углу сворачиваем, чтобы он не закрывал меню (музыка продолжает играть)
+    if (show && $("music").classList.contains("open")) setMusicOpen(false);
+  }
 
   async function decode(file) {
     if (window.createImageBitmap) {
@@ -632,8 +563,8 @@
   }
 
   function resize(src, max, quality) {
-    const w0 = src.naturalWidth || src.width;
-    const h0 = src.naturalHeight || src.height;
+    const w0 = src.videoWidth || src.naturalWidth || src.width;
+    const h0 = src.videoHeight || src.naturalHeight || src.height;
     const k = Math.min(1, max / Math.max(w0, h0));
     const w = Math.max(1, Math.round(w0 * k));
     const hh = Math.max(1, Math.round(h0 * k));
@@ -647,7 +578,7 @@
     return new Promise((res, rej) => c.toBlob((b) => (b ? res({ blob: b, w, h: hh }) : rej(new Error("encode"))), "image/jpeg", quality));
   }
 
-  async function addPhoto({ full, thumb, width, height }) {
+  async function addPhoto({ full, thumb, width, height }, priv) {
     const id = crypto.randomUUID();
     const full_path = `full/${id}.jpg`;
     const thumb_path = `thumb/${id}.jpg`;
@@ -656,7 +587,7 @@
     try {
       check(await sb.storage.from(BUCKET).upload(thumb_path, thumb, opts));
       const { data, error } = await sb.from("photos")
-        .insert({ id, full_path, thumb_path, width, height, author: me.name }).select().single();
+        .insert({ id, full_path, thumb_path, width, height, author: me.name, ...(priv ? { private: true } : {}) }).select().single();
       if (error) throw error;
       return toPhoto(data, (await sign([thumb_path]))[0]);
     } catch (e) {
@@ -665,24 +596,110 @@
     }
   }
 
+  // Видео загружается как есть. Бесплатный Supabase принимает файлы до 50 МБ — это примерно минута видео с телефона.
+  const MAX_VIDEO = 50 * 1024 * 1024;
+  const VIDEO_TYPES = { mp4: "video/mp4", m4v: "video/mp4", mov: "video/quicktime", webm: "video/webm" };
+  const VIDEO_EXT = { "video/mp4": "mp4", "video/quicktime": "mov", "video/webm": "webm" };
+  const isImageFile = (f) => f.type.startsWith("image/") || /\.(heic|heif)$/i.test(f.name);
+  const isVideoFile = (f) => f.type.startsWith("video/") || /\.(mp4|m4v|mov|webm)$/i.test(f.name);
+  function videoType(f) {
+    if (VIDEO_EXT[f.type]) return f.type;
+    const ext = ((/\.([a-z0-9]+)$/i.exec(f.name) || [])[1] || "").toLowerCase();
+    return VIDEO_TYPES[ext] || "";
+  }
+
+  // Обложка видео — кадр с первой секунды. Если браузер не умеет это видео, загружаем без обложки.
+  async function videoPoster(file) {
+    const url = URL.createObjectURL(file);
+    const v = document.createElement("video");
+    v.muted = true;
+    v.playsInline = true;
+    v.preload = "auto";
+    const once = (ev, ms) => new Promise((res, rej) => {
+      const t = setTimeout(() => rej(new Error(ev + " timeout")), ms);
+      v.addEventListener(ev, () => { clearTimeout(t); res(); }, { once: true });
+      v.addEventListener("error", () => { clearTimeout(t); rej(new Error("video error")); }, { once: true });
+    });
+    try {
+      v.src = url;
+      await once("loadeddata", 15000);
+      const duration = isFinite(v.duration) ? v.duration : 0;
+      let blob = null;
+      try {
+        v.currentTime = Math.min(1, duration / 3) || 0.05;
+        await once("seeked", 8000);
+        if (v.videoWidth && v.videoHeight) blob = (await resize(v, 720, 0.8)).blob;
+      } catch (e) { console.warn(e); }
+      return { blob, w: v.videoWidth || null, h: v.videoHeight || null, duration };
+    } catch (e) {
+      console.warn(e);
+      return { blob: null, w: null, h: null, duration: 0 };
+    } finally {
+      v.removeAttribute("src");
+      v.load();
+      URL.revokeObjectURL(url);
+    }
+  }
+
+  async function addVideo(file, priv) {
+    const type = videoType(file);
+    const id = crypto.randomUUID();
+    const full_path = `video/${id}.${VIDEO_EXT[type]}`;
+    const meta = await videoPoster(file);
+    const thumb_path = meta.blob ? `thumb/${id}.jpg` : "";
+    // некоторые телефоны не сообщают тип файла — подписываем его сами, иначе хранилище не примет
+    const body = file.type === type ? file : new Blob([file], { type });
+    check(await sb.storage.from(BUCKET).upload(full_path, body, { contentType: type, cacheControl: "31536000" }));
+    try {
+      if (meta.blob) check(await sb.storage.from(BUCKET).upload(thumb_path, meta.blob, { contentType: "image/jpeg", cacheControl: "31536000" }));
+      const { data, error } = await sb.from("photos").insert({
+        id, kind: "video", private: !!priv, full_path, thumb_path, author: me.name,
+        width: meta.w, height: meta.h, duration: meta.duration || null,
+      }).select().single();
+      if (error) throw error;
+      return toPhoto(data, thumb_path ? (await sign([thumb_path]))[0] : "");
+    } catch (e) {
+      await sb.storage.from(BUCKET).remove([full_path, thumb_path].filter(Boolean));
+      throw e;
+    }
+  }
+
   let uploading = false;
-  async function uploadFiles(fileList) {
+  async function uploadFiles(fileList, target = "photo") {
     if (!me || !me.couple) return;
-    const files = [...fileList].filter((f) => f.type.startsWith("image/") || /\.(heic|heif)$/i.test(f.name));
-    if (!files.length) return;
-    if (uploading) { toast("Подождите, ещё загружаются прошлые фото"); return; }
+    const files = [...fileList].filter((f) => (target === "photo" ? isImageFile(f)
+      : target === "video" ? isVideoFile(f) : isImageFile(f) || isVideoFile(f)));
+    if (!files.length) {
+      toast(target === "photo" ? "Это не фото" : target === "video" ? "Это не видео" : "Здесь можно только фото и видео");
+      return;
+    }
+    if (uploading) { toast("Подождите, ещё загружаются прошлые файлы"); return; }
+    const priv = target === "private";
+    const onlyVideo = files.every((f) => isVideoFile(f) && !isImageFile(f));
+    setView(priv ? "private" : onlyVideo ? "videos" : "photos");
     uploading = true;
     $("add-btn").disabled = true;
-    let ok = 0, fail = 0;
+    let ok = 0, fail = 0, big = 0, bad = 0;
     for (let n = 0; n < files.length; n++) {
-      toast(files.length > 1 ? `Загружаю ${n + 1} из ${files.length}…` : "Загружаю фото…", 0);
+      const f = files[n];
+      const video = isVideoFile(f) && !isImageFile(f);
+      toast(files.length > 1 ? `Загружаю ${n + 1} из ${files.length}…`
+        : video ? "Загружаю видео… Это может занять пару минут" : "Загружаю фото…", 0);
       try {
-        const src = await decode(files[n]);
-        const full = await resize(src, 2560, 0.88);
-        const thumb = await resize(src, 720, 0.8);
-        if (src.close) src.close();
-        photos.unshift(await addPhoto({ full: full.blob, thumb: thumb.blob, width: full.w, height: full.h }));
-        renderGallery();
+        let item;
+        if (video) {
+          if (f.size > MAX_VIDEO) { big++; continue; }
+          if (!videoType(f)) { bad++; continue; }
+          item = await addVideo(f, priv);
+        } else {
+          const src = await decode(f);
+          const full = await resize(src, 2560, 0.88);
+          const thumb = await resize(src, 720, 0.8);
+          if (src.close) src.close();
+          item = await addPhoto({ full: full.blob, thumb: thumb.blob, width: full.w, height: full.h }, priv);
+        }
+        allItems.unshift(item);
+        refreshView();
         ok++;
       } catch (e) {
         console.error(e);
@@ -691,9 +708,13 @@
     }
     uploading = false;
     $("add-btn").disabled = false;
-    if (fail && !ok) toast("Не получилось загрузить фото 😔 Попробуйте ещё раз", 4000);
-    else if (fail) toast(`Добавлено ${ok} фото, ${fail} не загрузилось`, 4000);
-    else toast(ok > 1 ? `Добавлено ${ok} фото ❤️` : "Фото добавлено ❤️");
+    const added = ok ? ` Добавлено: ${ok}.` : "";
+    if (big) toast(`Видео больше 50 МБ не помещается — обрежьте его или снимите покороче.${added}`, 6000);
+    else if (bad) toast(`Такой формат видео не подходит, нужен MP4 или MOV.${added}`, 5000);
+    else if (fail && !ok) toast("Не получилось загрузить 😔 Попробуйте ещё раз", 4000);
+    else if (fail) toast(`Добавлено ${ok}, ${fail} не загрузилось`, 4000);
+    else if (ok > 1) toast(`Добавлено ${ok} ❤️`);
+    else toast(files[0] && isVideoFile(files[0]) && !isImageFile(files[0]) ? "Видео добавлено ❤️" : "Фото добавлено ❤️");
   }
 
   /* ---------- photo view: likes, comments, music ---------- */
@@ -716,6 +737,7 @@
     if (lb < 0) return;
     lb = -1;
     lbToken++;
+    stopVideo();
     $("lightbox").hidden = true;
     $("lb-img").removeAttribute("src");
     document.body.classList.remove("no-scroll");
@@ -731,9 +753,19 @@
     const p = photos[lb];
     if (!p) return closeLightbox();
     const token = ++lbToken;
+    const video = p.kind === "video";
     const img = $("lb-img");
-    img.src = p.thumbUrl;
-    img.alt = p.caption || "Наше фото";
+    const vid = $("lb-video");
+    stopVideo();
+    img.hidden = video;
+    vid.hidden = !video;
+    if (video) {
+      img.removeAttribute("src");
+      vid.poster = p.thumbUrl || "";
+    } else {
+      img.src = p.thumbUrl;
+      img.alt = p.caption || "Наше фото";
+    }
     $("lb-caption").hidden = !me.couple;
     $("lb-caption").value = p.caption;
     $("lb-caption-text").textContent = p.caption;
@@ -742,7 +774,13 @@
     $("lb-prev").disabled = lb <= 0;
     $("lb-next").disabled = lb >= photos.length - 1;
     $("lb-delete").hidden = !me.couple;
-    $("lb-wall").hidden = !me.couple;
+    $("lb-wall").hidden = !me.couple || video || p.private;
+    const lock = $("lb-private");
+    lock.hidden = !me.couple;
+    lock.classList.toggle("on", p.private);
+    lock.title = p.private ? "Сделать видимым для всех" : "Убрать в приват";
+    lock.setAttribute("aria-label", lock.title);
+    $("lb-delete").setAttribute("aria-label", video ? "Удалить видео" : "Удалить фото");
     $("lb-side").scrollTop = 0;
     $("lb-cinput").value = "";
     fitTextarea();
@@ -751,11 +789,52 @@
     renderComments(p, true);
     renderPhotoMusic(p);
     sign([p.full_path]).then(([url]) => {
+      if (video) {
+        if (token === lbToken) vid.src = url;
+        return;
+      }
       const full = new Image();
       full.onload = () => { if (token === lbToken) img.src = url; };
       full.src = url;
     }).catch((e) => console.error(e));
     loadDetails(p, token);
+  }
+
+  function stopVideo() {
+    const v = $("lb-video");
+    if (v.getAttribute("src")) {
+      v.pause();
+      v.removeAttribute("src");
+      v.load();
+    }
+    videoPlaying = false;
+  }
+
+  // Азиз и Севинч переносят фото или видео в приват и обратно
+  async function togglePrivate() {
+    const p = photos[lb];
+    if (!p || !me.couple) return;
+    const to = !p.private;
+    const what = p.kind === "video" ? "видео" : "фото";
+    if (!to && !confirm(`Сделать это ${what} видимым для всех?`)) return;
+    const btn = $("lb-private");
+    btn.disabled = true;
+    try {
+      check(await sb.from("photos").update({ private: to }).eq("id", p.id));
+    } catch (e) {
+      console.error(e);
+      toast("Не получилось, попробуйте ещё раз");
+      return;
+    } finally {
+      btn.disabled = false;
+    }
+    p.private = to;
+    toast(to ? `Теперь это ${what} видят только близкие 🔒` : `Теперь это ${what} видят все`);
+    const i = lb;
+    refreshView();
+    if (!photos.length) return closeLightbox();
+    lb = Math.min(i, photos.length - 1);
+    showPhoto();
   }
 
   async function loadDetails(p, token) {
@@ -952,21 +1031,22 @@
   async function deletePhoto() {
     const p = photos[lb];
     if (!p || !me.couple) return;
-    if (!confirm("Удалить это фото? Оно пропадёт у всех, вместе с лайками и комментариями.")) return;
+    const what = p.kind === "video" ? "видео" : "фото";
+    if (!confirm(`Удалить это ${what}? Оно пропадёт у всех, вместе с лайками и комментариями.`)) return;
     try {
       check(await sb.from("photos").delete().eq("id", p.id));
-      await sb.storage.from(BUCKET).remove([p.full_path, p.thumb_path]);
+      await sb.storage.from(BUCKET).remove([p.full_path, p.thumb_path].filter(Boolean));
     } catch (e) {
       console.error(e);
-      toast("Не получилось удалить фото");
+      toast(`Не получилось удалить ${what}`);
       return;
     }
     delete urlCache[p.full_path];
     delete urlCache[p.thumb_path];
     saveUrlCache();
-    photos = photos.filter((x) => x !== p);
-    renderGallery();
-    toast("Фото удалено");
+    allItems = allItems.filter((x) => x !== p);
+    refreshView();
+    toast(p.kind === "video" ? "Видео удалено" : "Фото удалено");
     if (!photos.length) return closeLightbox();
     if (lb >= photos.length) lb = photos.length - 1;
     showPhoto();
@@ -980,14 +1060,15 @@
       const res = await fetch(url);
       if (!res.ok) throw new Error("download " + res.status);
       const u = URL.createObjectURL(await res.blob());
-      const a = h("a", { href: u, download: `aziz-sevinch-${new Date(p.created_at).toISOString().slice(0, 10)}.jpg` });
+      const ext = p.full_path.split(".").pop() || "jpg";
+      const a = h("a", { href: u, download: `aziz-sevinch-${new Date(p.created_at).toISOString().slice(0, 10)}.${ext}` });
       document.body.append(a);
       a.click();
       a.remove();
       setTimeout(() => URL.revokeObjectURL(u), 10000);
     } catch (e) {
       console.error(e);
-      toast("Не получилось скачать фото");
+      toast(p.kind === "video" ? "Не получилось скачать видео" : "Не получилось скачать фото");
     }
   }
 
@@ -1267,8 +1348,13 @@
   // Открыли, пролистали или закрыли фото — решаем, какая песня должна играть.
   function syncMusic() {
     const p = lb >= 0 ? photos[lb] : null;
-    const m = p ? storedMusic(p.music) : null;
+    const m = p && p.kind !== "video" ? storedMusic(p.music) : null;
     photoActive = !!m;
+    if (videoPlaying) { // видео со своим звуком — музыка молчит
+      deckPause(mainDeck);
+      deckPause(photoDeck);
+      return;
+    }
     if (m && !(photoDeck.failed && photoDeck.key === songKey(m))) {
       deckPause(mainDeck);
       deckLoad(photoDeck, m, musicOn);
@@ -1300,8 +1386,8 @@
   }
 
   function renderPhotoMusic(p) {
-    const m = storedMusic(p.music);
-    $("lb-music").hidden = !m && !me.couple;
+    const m = p.kind === "video" ? null : storedMusic(p.music);
+    $("lb-music").hidden = p.kind === "video" || (!m && !me.couple);
     $("lbm-song").hidden = !m;
     $("lbm-change").hidden = !me.couple;
     $("lbm-add").hidden = !(me.couple && !m);
@@ -1828,13 +1914,14 @@
   function renderWallStrip() {
     const strip = $("wall-strip");
     strip.textContent = "";
-    for (const p of photos) {
+    const pics = allItems.filter((p) => p.kind !== "video" && !p.private);
+    for (const p of pics) {
       strip.append(h("button", {
         type: "button", class: "wall-thumb", "data-path": p.full_path, "aria-label": "Поставить это фото на обои",
         onclick: () => pickWallPhoto(p),
       }, h("img", { src: p.thumbUrl, alt: "", loading: "lazy", decoding: "async" })));
     }
-    $("wall-strip-wrap").hidden = !photos.length;
+    $("wall-strip-wrap").hidden = !pics.length;
   }
 
   function renderThemeDialog() {
@@ -1964,6 +2051,193 @@
     }
   }
 
+  /* ---------- «Насколько вы близки к нам?» ---------- */
+
+  // Гость отвечает на вопросы о нас. Каждый ответ проверяет сервер (правильных ответов в коде нет).
+  // На вопрос одна попытка: ошибка закрывает вопросы, а снова попробовать можно через 2 минуты.
+  // Кто ответил на всё, тому сервер открывает приватные фото и видео.
+  const WRONG = ["Неправильно 💔", "Мимо 💔", "Не-а 🙈"];
+  let quizWait = 0; // до какого времени ждать после ошибки
+
+  async function loadCloseState() {
+    try {
+      const { data, error } = await sb.rpc("quiz_status");
+      if (error) throw error;
+      closeOk = me.couple || !!(data && data.passed);
+      quizWait = Date.now() + ((data && data.wait) || 0) * 1000;
+    } catch (e) { console.warn(e); }
+    renderTabs();
+  }
+
+  const waitText = (sec) => (sec > 60 ? `${Math.ceil(sec / 60)} мин` : `${Math.max(1, Math.ceil(sec))} сек`);
+
+  function quizScreen(step) {
+    const steps = $("close-steps");
+    steps.hidden = step == null;
+    steps.textContent = "";
+    if (step != null) QUIZ.forEach((_, i) => steps.append(h("span", { class: i < step ? "done" : i === step ? "on" : "" })));
+    const box = $("close-body");
+    box.textContent = "";
+    return box;
+  }
+
+  function openCloseQuiz() {
+    if (closeOk) return setView("private");
+    quizIntro();
+    $("close-dialog").showModal();
+  }
+
+  function quizIntro() {
+    const box = quizScreen(null);
+    const n = QUIZ.length;
+    const left = (quizWait - Date.now()) / 1000;
+    box.append(
+      h("h2", { id: "close-title" }, "Насколько вы близки к нам?"),
+      h("p", { class: "sub" }, `Ответьте на ${n} ${plural(n, "вопрос", "вопроса", "вопросов")} о нас — и откроются наши приватные фото и видео. На каждый вопрос одна попытка.`),
+      left > 0
+        ? h("p", { class: "mood no" }, `Неправильный ответ 💔 Следующая попытка через ${waitText(left)}`)
+        : h("button", { type: "button", class: "btn btn-primary btn-wide", onclick: () => quizQuestion(0) }, "Начать"));
+  }
+
+  async function quizCheck(qid, answer) {
+    const { data, error } = await sb.rpc("quiz_answer", { p_qid: qid, p_answer: answer });
+    if (error) throw error;
+    return data || {};
+  }
+
+  function quizQuestion(i) {
+    const q = QUIZ[i];
+    if (!q) return quizDone();
+    const box = quizScreen(i);
+    box.append(h("p", { class: "q-num" }, `Вопрос ${i + 1} из ${QUIZ.length}`), h("h2", {}, q.text));
+    const mood = h("p", { class: "mood", role: "status" });
+    const dialog = $("close-dialog");
+
+    // ответ уходит на сервер: верно — дальше, неверно — вопросы закрываются
+    async function send(answer, { good, bad, retry }) {
+      setMood(mood, "Проверяю…");
+      let r;
+      try {
+        r = await quizCheck(q.id, answer);
+      } catch (e) {
+        console.error(e);
+        setMood(mood, "Не получилось проверить. Проверьте интернет и попробуйте ещё раз.", "no");
+        retry();
+        return;
+      }
+      if (r.wait) {
+        quizWait = Date.now() + r.wait * 1000;
+        setMood(mood, `Следующая попытка через ${waitText(r.wait)}`, "no");
+        return;
+      }
+      if (!r.ok) {
+        bad();
+        setMood(mood, pick(WRONG), "no");
+        shake("close-dialog");
+        quizWait = Date.now() + 120000;
+        setTimeout(() => {
+          if (dialog.open) dialog.close();
+          toast("Неправильно 💔 Попробовать снова можно через 2 минуты", 4000);
+        }, 1500);
+        return;
+      }
+      good();
+      setMood(mood, pick(YES), "yes");
+      await wait(750);
+      if (!dialog.open) return;
+      if (r.passed) quizDone();
+      else quizQuestion(i + 1);
+    }
+
+    if (q.dates) {
+      const inputs = q.dates.map((name) => {
+        const input = h("input", {
+          type: "text", inputMode: "numeric", autocomplete: "off", maxLength: 10,
+          placeholder: "ДД.ММ.ГГГГ", oninput: maskDate,
+          onblur: () => { const p = parseDate(input.value); if (p) input.value = p; },
+        });
+        return { name, input };
+      });
+      const btn = h("button", { type: "submit", class: "btn btn-primary btn-wide" }, "Проверить");
+      const form = h("form", { class: "dates", novalidate: true },
+        inputs.map(({ name, input }) => h("label", { class: "date-field" }, h("span", {}, name), input)), btn);
+      form.addEventListener("submit", (e) => {
+        e.preventDefault();
+        if (btn.disabled) return;
+        let badFormat = false;
+        const vals = inputs.map(({ input }) => {
+          const p = parseDate(input.value);
+          input.classList.toggle("bad", !p);
+          if (!p) badFormat = true;
+          return p;
+        });
+        // опечатка в формате — ещё не ответ, её можно исправить
+        if (badFormat) { setMood(mood, "Напишите дату так: 31.12.2000", "no"); shake("close-dialog"); return; }
+        btn.disabled = true;
+        inputs.forEach(({ input }) => { input.readOnly = true; });
+        send(vals.join("|"), {
+          good: () => inputs.forEach(({ input }) => input.classList.add("good")),
+          bad: () => inputs.forEach(({ input }) => input.classList.add("bad")),
+          retry: () => { btn.disabled = false; inputs.forEach(({ input }) => { input.readOnly = false; }); },
+        });
+      });
+      box.append(form, mood);
+      setTimeout(() => inputs[0].input.focus({ preventScroll: true }), 50);
+      return;
+    }
+
+    const list = h("div", { class: "options" });
+    q.options.forEach((text, n) => {
+      const btn = h("button", { type: "button", class: "option" },
+        h("span", { class: "opt-mark" }, String(n + 1)), h("span", {}, text));
+      btn.addEventListener("click", () => {
+        if (list.dataset.busy) return;
+        list.dataset.busy = "1";
+        send(norm(text), {
+          good: () => btn.classList.add("good"),
+          bad: () => { btn.classList.add("bad"); for (const b of list.children) b.disabled = true; },
+          retry: () => { delete list.dataset.busy; },
+        });
+      });
+      list.append(btn);
+    });
+    box.append(list, mood);
+  }
+
+  // Точки в дате ставятся сами, если вводить только цифры: 01022003 → 01.02.2003
+  function maskDate(e) {
+    const el = e.target;
+    el.classList.remove("bad");
+    if (e.inputType && e.inputType.startsWith("delete")) return;
+    const v = el.value;
+    if (!/^[\d.]*$/.test(v)) return;
+    for (let k = 0; k < v.length; k++) if (v[k] === "." && k !== 2 && k !== 5) return;
+    const d = v.replace(/\D/g, "").slice(0, 8);
+    let out = d.slice(0, 2);
+    if (d.length > 2) out += "." + d.slice(2, 4);
+    if (d.length > 4) out += "." + d.slice(4);
+    if (v.endsWith(".") && (d.length === 2 || d.length === 4)) out += ".";
+    if (out !== v) el.value = out;
+  }
+
+  function quizDone() {
+    closeOk = true;
+    renderTabs();
+    const box = quizScreen(QUIZ.length);
+    const btn = h("button", { type: "button", class: "btn btn-primary btn-wide" }, "Смотреть 🔒");
+    btn.addEventListener("click", async () => {
+      btn.disabled = true;
+      await loadPhotos();
+      $("close-dialog").close();
+      setView("private");
+    });
+    box.append(
+      h("p", { class: "q-num" }, "Все ответы верные"),
+      h("h2", {}, "Вы правда близки нам ❤️"),
+      h("p", { class: "sub" }, "Теперь вам открыты наши приватные фото и видео."),
+      btn);
+  }
+
   /* ---------- floating hearts on the gate ---------- */
 
   function hearts() {
@@ -1982,12 +2256,33 @@
   /* ---------- wiring ---------- */
 
   function wire() {
-    $("add-btn").addEventListener("click", pickFiles);
+    $("add-btn").addEventListener("click", () => toggleAddMenu());
+    for (const b of $("add-menu").querySelectorAll("[data-add]")) b.addEventListener("click", () => pickFiles(b.dataset.add));
+    document.addEventListener("click", (e) => {
+      if (!$("add-menu").hidden && !e.target.closest(".add-wrap")) toggleAddMenu(false);
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && !$("add-menu").hidden) toggleAddMenu(false);
+    });
     $("file-input").addEventListener("change", (e) => {
       const files = e.target.files;
-      if (files && files.length) uploadFiles(files);
+      if (files && files.length) uploadFiles(files, pickTarget);
       e.target.value = "";
     });
+    for (const b of document.querySelectorAll("#tabs .tab")) b.addEventListener("click", () => setView(b.dataset.view));
+    $("close-btn").addEventListener("click", openCloseQuiz);
+    $("close-x").addEventListener("click", () => $("close-dialog").close());
+    $("lb-private").addEventListener("click", togglePrivate);
+
+    // Видео со своим звуком: пока оно играет, музыка сайта молчит
+    const vid = $("lb-video");
+    vid.addEventListener("play", () => {
+      videoPlaying = true;
+      deckPause(mainDeck);
+      deckPause(photoDeck);
+    });
+    vid.addEventListener("pause", () => { videoPlaying = false; });
+    vid.addEventListener("ended", () => { videoPlaying = false; });
 
     $("lb-close").addEventListener("click", closeLightbox);
     $("lb-prev").addEventListener("click", () => step(-1));
@@ -2020,7 +2315,8 @@
 
     let tx = null, ty = 0;
     stage.addEventListener("touchstart", (e) => {
-      if (e.touches.length !== 1) { tx = null; return; }
+      // по видео не листаем: там свои кнопки и перемотка
+      if (e.touches.length !== 1 || e.target.tagName === "VIDEO") { tx = null; return; }
       tx = e.touches[0].clientX;
       ty = e.touches[0].clientY;
     }, { passive: true });
@@ -2044,7 +2340,8 @@
     // Браузеры включают звук только после нажатия на страницу. Если музыка ещё ни разу
     // не заиграла, первое нажатие где угодно на сайте её включает.
     const kick = () => setTimeout(() => {
-      if (musicStarted || !musicOn || !appOpen) return;
+      if (musicStarted || !musicOn || !appOpen || videoPlaying) return;
+      if (lb >= 0 && photos[lb] && photos[lb].kind === "video") return;
       const d = activeDeck();
       if (d.song && !d.failed && !deckBusy(d)) deckPlay(d);
     }, 0);
@@ -2092,7 +2389,6 @@
       await sb.auth.signOut().catch(() => {});
       ls.del("as-urls");
       ls.del("as-guest");
-      ls.del("as-quiz");
       relock();
     });
 
@@ -2107,7 +2403,7 @@
       e.preventDefault();
       depth = 0;
       $("drop").hidden = true;
-      uploadFiles(e.dataTransfer.files);
+      uploadFiles(e.dataTransfer.files, view === "private" ? "private" : "auto");
     });
 
     // Вернулись на вкладку — подтягиваем новые фото, лайки и комментарии
@@ -2131,10 +2427,9 @@
       const session = await currentSession();
       if (session && coupleName(session.user.email)) {
         if (ss.get("as-gate") === "1") return await enterApp();
-        return startQuiz("couple");
+        return showAdmin(coupleName(session.user.email));
       }
-      // гость входит сразу, только если уже ответил на вопросы на этом устройстве
-      if (session && ls.get("as-quiz") === "1") return await enterApp();
+      if (session) return await enterApp();
     } catch (e) {
       console.error(e);
       return showWelcome("Не получилось открыть альбом. Проверьте интернет.");

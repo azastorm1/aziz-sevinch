@@ -11,7 +11,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,500;0,600;1,500;1,600&family=Manrope:wght@400;500;600;700&display=swap">
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Great+Vibes&amp;text=by%20356%20and%20sponsored%20by%20normdgtl&amp;display=swap">
-  <link rel="stylesheet" href="assets/style.css?v=10">
+  <link rel="stylesheet" href="assets/style.css?v=11">
   <script>
     // Оформление, выбранное Азизом и Севинч, применяется сразу, без мигания старых цветов.
     try {
@@ -24,7 +24,7 @@
   <div id="wallpaper" class="wallpaper" aria-hidden="true"></div>
   <div class="signature">by 356 and sponsored by normdgtl</div>
 
-  <!-- Вход: все отвечают на вопросы; гости пишут имя, Азиз и Севинч в конце вводят пароль -->
+  <!-- Вход: гости пишут имя, Азиз и Севинч вводят пароль админов -->
   <section id="gate" class="gate" aria-labelledby="gate-title">
     <div class="hearts" aria-hidden="true"></div>
     <div class="gate-card" id="gate-card">
@@ -37,22 +37,46 @@
   <!-- Альбом -->
   <div id="app" class="app" hidden>
     <header class="hero">
-      <p class="eyebrow">наш маленький альбом</p>
+      <p class="eyebrow" id="hero-eyebrow">наш маленький альбом</p>
       <h1>Азиз <span class="amp">&amp;</span> Севинч</h1>
       <p class="together" id="together">вместе с 10 октября</p>
+      <button class="btn btn-ghost close-btn" id="close-btn" type="button" hidden>Насколько вы близки к нам? 💞</button>
     </header>
 
     <div class="toolbar">
       <div class="toolbar-in">
-        <span class="count" id="count"></span>
+        <div class="tabs-wrap">
+          <div class="tabs" id="tabs" role="tablist" aria-label="Разделы альбома">
+            <button class="tab on" type="button" role="tab" data-view="photos" aria-selected="true">Фото</button>
+            <button class="tab" type="button" role="tab" data-view="videos" aria-selected="false">Видео</button>
+            <button class="tab" type="button" role="tab" data-view="private" aria-selected="false" id="tab-private" hidden>🔒 Приват</button>
+          </div>
+          <span class="count" id="count"></span>
+        </div>
         <div class="toolbar-actions">
           <button class="icon-btn icon-btn-sm" id="theme-btn" type="button" aria-label="Оформление сайта" title="Оформление" hidden>
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2.5a9.5 9.5 0 0 0 0 19c1 0 1.6-.8 1.6-1.7 0-.4-.2-.8-.4-1.1-.3-.3-.4-.6-.4-1.1 0-.9.7-1.6 1.6-1.6h1.9c2.9 0 5.2-2.3 5.2-5.2C21.5 6.2 17.3 2.5 12 2.5z"/><circle cx="7.5" cy="11.5" r="1.2"/><circle cx="10" cy="7" r="1.2"/><circle cx="15" cy="7" r="1.2"/></svg>
           </button>
-          <button class="btn btn-primary" id="add-btn" type="button" hidden>
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
-            Добавить фото
-          </button>
+          <div class="add-wrap">
+            <button class="btn btn-primary" id="add-btn" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="add-menu" hidden>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+              Добавить
+            </button>
+            <div class="add-menu" id="add-menu" role="menu" hidden>
+              <button type="button" role="menuitem" data-add="photo">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="M21 15l-3.1-3.1a2 2 0 0 0-2.8 0L6 21"/></svg>
+                Добавить фото
+              </button>
+              <button type="button" role="menuitem" data-add="video">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="6" width="13" height="12" rx="2"/><path d="M15.5 10.5l6-3.5v10l-6-3.5"/></svg>
+                Добавить видео
+              </button>
+              <button type="button" role="menuitem" data-add="private">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="11" width="14" height="9.5" rx="2"/><path d="M8.5 11V8a3.5 3.5 0 0 1 7 0v3"/></svg>
+                Загрузить в приват
+              </button>
+            </div>
+          </div>
         </div>
       </div>
     </div>
@@ -78,6 +102,7 @@
     <div class="lb-layout">
       <div class="lb-stage" id="lb-stage">
         <img id="lb-img" alt="">
+        <video id="lb-video" controls playsinline preload="metadata" hidden></video>
         <span class="lb-burst" id="lb-burst" aria-hidden="true">
           <svg viewBox="0 0 24 24"><path d="M12 20.5s-7.6-4.7-9.4-9.3C1.4 7.9 3.6 4.5 7 4.5c2 0 3.6 1.1 5 3 1.4-1.9 3-3 5-3 3.4 0 5.6 3.4 4.4 6.7-1.8 4.6-9.4 9.3-9.4 9.3z"/></svg>
         </span>
@@ -109,7 +134,10 @@
           <button type="button" class="icon-btn icon-btn-sm" id="lb-wall" aria-label="Поставить на обои сайта" title="Поставить на обои" hidden>
             <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="M21 15l-3.1-3.1a2 2 0 0 0-2.8 0L6 21"/></svg>
           </button>
-          <button type="button" class="icon-btn icon-btn-sm" id="lb-download" aria-label="Скачать фото" title="Скачать">
+          <button type="button" class="icon-btn icon-btn-sm lock-btn" id="lb-private" aria-label="Убрать в приват" title="Убрать в приват" hidden>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="11" width="14" height="9.5" rx="2"/><path d="M8.5 11V8a3.5 3.5 0 0 1 7 0v3"/></svg>
+          </button>
+          <button type="button" class="icon-btn icon-btn-sm" id="lb-download" aria-label="Скачать" title="Скачать">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg>
           </button>
           <button type="button" class="icon-btn icon-btn-sm danger" id="lb-delete" aria-label="Удалить фото" title="Удалить фото" hidden>
@@ -267,9 +295,18 @@
   <div id="drop" class="drop" hidden><p>Отпустите, чтобы добавить фото</p></div>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
   <input type="file" id="file-input" accept="image/*" multiple hidden>
+  <!-- «Насколько вы близки к нам?»: ответы проверяет сервер, после всех верных открывается «Приват» -->
+  <dialog id="close-dialog" class="dialog close-dialog" aria-labelledby="close-title">
+    <button type="button" class="icon-btn icon-btn-sm close-x" id="close-x" aria-label="Закрыть">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+    </button>
+    <p class="eyebrow">Азиз &amp; Севинч</p>
+    <div class="steps" id="close-steps" aria-hidden="true" hidden></div>
+    <div id="close-body" class="question"></div>
+  </dialog>
 
   <script src="assets/config.js?v=2"></script>
   <script src="assets/vendor/supabase.js?v=2.120.0"></script>
-  <script src="assets/app.js?v=9"></script>
+  <script src="assets/app.js?v=10"></script>
 </body>
 </html>
