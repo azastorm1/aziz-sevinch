@@ -542,7 +542,7 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
 .lbm-head { display: flex; align-items: center; gap: 8px; margin: 0 2px 8px; color: var(--muted); font-size: 14px; font-weight: 600; }
 .lbm-head svg { width: 18px; height: 18px; color: var(--rose); }
 .lbm-head .link { margin-left: auto; }
-.lb-music iframe { display: block; width: 100%; border: 0; border-radius: 12px; background: #fff; }
+.lb-music iframe { display: block; width: 100%; height: auto; aspect-ratio: 16 / 9; border: 0; border-radius: 12px; background: #000; }
 .lb-music > .btn svg { width: 18px; height: 18px; }
 
 .lb-comments { margin-top: 22px; }
@@ -620,20 +620,20 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
   background: var(--panel);
   box-shadow: 0 24px 60px -20px rgba(0, 0, 0, 0.8);
   transform-origin: bottom right;
-  transition: opacity 0.25s ease, transform 0.25s ease, visibility 0.25s;
+  transition: opacity 0.25s ease, transform 0.25s ease;
 }
+/* Прячем прозрачностью, а не visibility: на некоторых телефонах скрытое видео ставится на паузу. */
 .music:not(.open) .music-panel {
   position: absolute;
   right: 0;
   bottom: 64px;
   opacity: 0;
   transform: translateY(10px) scale(0.96);
-  visibility: hidden;
   pointer-events: none;
 }
 .music-head { display: flex; align-items: center; justify-content: space-between; margin: 0 2px 10px; }
 .music-head span { font-family: var(--serif); font-size: 22px; font-weight: 600; }
-.music-frame iframe { display: block; width: 100%; border: 0; border-radius: 12px; background: #fff; }
+.music-frame iframe { display: block; width: 100%; height: auto; aspect-ratio: 16 / 9; min-height: 190px; border: 0; border-radius: 12px; background: #000; }
 .music-hint { margin: 10px 2px 0; color: var(--muted); font-size: 12px; line-height: 1.4; }
 .music-empty { padding: 18px 10px; border: 1px dashed var(--line-2); border-radius: 14px; text-align: center; }
 .music-empty p { margin: 0 0 12px; color: var(--muted); font-size: 14px; }

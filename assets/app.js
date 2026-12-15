@@ -502,7 +502,7 @@
       const stats = [];
       if (p.likeCount) stats.push(h("span", { class: "st-heart" }, icon("heart"), String(p.likeCount)));
       if (p.commentCount) stats.push(h("span", {}, icon("comment"), String(p.commentCount)));
-      if (p.music) stats.push(h("span", { title: "У фото есть песня" }, icon("note")));
+      if (storedMusic(p.music)) stats.push(h("span", { title: "У фото есть песня" }, icon("note")));
       const foot = p.caption || stats.length
         ? h("span", { class: "tile-foot" }, h("span", { class: "tile-cap" }, p.caption), stats.length ? h("span", { class: "tile-stats" }, stats) : null)
         : null;
@@ -892,52 +892,74 @@
     }
   }
 
-  /* ---------- music (Яндекс Музыка) ---------- */
+  /* ---------- music (YouTube) ---------- */
 
-  // Принимает ссылку на трек, альбом или плейлист либо HTML-код плеера и возвращает адрес плеера.
-  function parseMusic(input) {
-    let s = String(input || "").trim();
-    let height = 0;
-    const src = /src\s*=\s*["']([^"']+)["']/i.exec(s);
-    if (src) {
-      const hm = /height\s*[:=]\s*["']?(\d+)/i.exec(s);
-      if (hm) height = +hm[1];
-      s = src[1].replace(/&amp;/g, "&");
-    }
-    let u;
-    try { u = new URL(s); } catch { return null; }
-    if (u.protocol !== "https:" || !/^music\.yandex\.[a-z.]+$/.test(u.hostname)) return null;
-    const base = `https://${u.hostname}/iframe/`;
-    const p = u.pathname;
-    let m, out = null, kind = "list";
-    if (p.startsWith("/iframe")) { out = u.href; kind = /track/.test(u.href) ? "track" : "list"; }
-    else if ((m = /^\/album\/(\d+)\/track\/(\d+)/.exec(p))) { out = `${base}#track/${m[2]}/${m[1]}`; kind = "track"; }
-    else if ((m = /^\/track\/(\d+)/.exec(p))) {
-      const album = u.searchParams.get("albumId") || u.searchParams.get("album");
-      out = album ? `${base}#track/${m[1]}/${album}` : `${base}#track/${m[1]}`;
-      kind = "track";
-    }
-    else if ((m = /^\/album\/(\d+)/.exec(p))) out = `${base}#album/${m[1]}`;
-    else if ((m = /^\/users\/([^/]+)\/playlists\/(\d+)/.exec(p))) out = `${base}#playlist/${m[1]}/${m[2]}`;
-    else if ((m = /^\/playlists\/([\w.-]+)/.exec(p))) out = `${base}#playlist/${m[1]}`;
-    if (!out) return null;
-    if (!height) height = kind === "track" ? 180 : 420;
-    return { src: out, height: Math.min(560, Math.max(100, height)) };
+  const YT_ID = /^[\w-]{11}$/;
+  const YT_LIST = /^[\w-]{10,80}$/;
+  const isVideoId = (v) => YT_ID.test(v) && v !== "videoseries";
+
+  // Время начала из ссылки: «90», «90s», «1m30s», «1h2m3s».
+  function ytStart(t) {
+    if (!t) return 0;
+    if (/^\d+$/.test(t)) return +t;
+    const m = /^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$/.exec(t);
+    return m ? (+m[1] || 0) * 3600 + (+m[2] || 0) * 60 + (+m[3] || 0) : 0;
   }
 
-  // Сохранённое значение снова проверяется: в плеер попадают только адреса Яндекс Музыки.
+  // Принимает ссылку на видео или плейлист YouTube / YouTube Music (или код встраивания)
+  // и возвращает { v, list, start }.
+  function parseMusic(input) {
+    const s = String(input || "").trim();
+    const src = /src\s*=\s*["']([^"']+)["']/i.exec(s);
+    const link = src ? src[1].replace(/&amp;/g, "&") : (/https?:\/\/\S+/i.exec(s) || [s])[0];
+    let u;
+    try { u = new URL(/^https?:\/\//i.test(link) ? link : "https://" + link); } catch { return null; }
+    const host = u.hostname.toLowerCase().replace(/^(www|m|music)\./, "");
+    const parts = u.pathname.split("/").filter(Boolean);
+    let v = "";
+    if (host === "youtu.be") v = parts[0] || "";
+    else if (host === "youtube.com" || host === "youtube-nocookie.com") {
+      if (parts[0] === "watch") v = u.searchParams.get("v") || "";
+      else if (["embed", "shorts", "live", "v"].includes(parts[0])) v = parts[1] || "";
+    } else return null;
+    const list = u.searchParams.get("list") || "";
+    const m = {};
+    if (isVideoId(v)) m.v = v;
+    // Автомиксы (RD…) и личные списки (лайки, «Смотреть позже») не играют на чужих сайтах.
+    const privateList = /^RD/.test(list) || ["LL", "WL", "LM"].includes(list);
+    if (YT_LIST.test(list) && !(m.v && privateList)) m.list = list;
+    if (!m.v && !m.list) return null;
+    const start = ytStart(u.searchParams.get("t") || u.searchParams.get("start"));
+    if (m.v && start > 0) m.start = Math.min(start, 86400);
+    return m;
+  }
+
+  // Сохранённое значение проверяется заново. Старые песни из Яндекс Музыки сюда не проходят.
   function storedMusic(json) {
     if (!json) return null;
     try {
       const o = JSON.parse(json);
-      const m = parseMusic(o.src);
-      if (m && o.height) m.height = Math.min(560, Math.max(100, +o.height || m.height));
+      const m = {};
+      if (typeof o.v === "string" && isVideoId(o.v)) m.v = o.v;
+      if (typeof o.list === "string" && YT_LIST.test(o.list)) m.list = o.list;
+      if (!m.v && !m.list) return null;
+      const start = Math.floor(+o.start);
+      if (m.v && start > 0) m.start = Math.min(start, 86400);
       return m;
     } catch { return null; }
   }
 
+  function musicSrc(m) {
+    const q = new URLSearchParams({ playsinline: "1", rel: "0" });
+    if (m.list) q.set("list", m.list);
+    if (m.start) q.set("start", String(m.start));
+    return `https://www.youtube-nocookie.com/embed/${m.v || "videoseries"}?${q}`;
+  }
+
   const musicFrame = (m) => h("iframe", {
-    src: m.src, title: "Яндекс Музыка", allow: "autoplay; clipboard-write; encrypted-media", style: `height:${m.height}px`,
+    src: musicSrc(m), title: "YouTube",
+    allow: "autoplay; encrypted-media; picture-in-picture; web-share; fullscreen",
+    allowFullscreen: true, referrerPolicy: "strict-origin-when-cross-origin",
   });
 
   let mainMusic = null;
@@ -1000,6 +1022,7 @@
   let musicY = 0;
   function setMusicOpen(open) {
     $("music").classList.toggle("open", open);
+    $("music-panel").inert = !open;
     $("music-toggle").setAttribute("aria-expanded", String(open));
     musicY = window.scrollY;
   }
@@ -1012,7 +1035,7 @@
     $("music-note").textContent = forPhoto
       ? "Её сможет включить каждый, кто откроет это фото."
       : "Она играет на всём сайте — у вас и у гостей.";
-    $("music-remove").hidden = !(forPhoto ? photos[lb] && photos[lb].music : mainMusic);
+    $("music-remove").hidden = !(forPhoto ? storedMusic(photos[lb] && photos[lb].music) : mainMusic);
     $("music-input").value = "";
     $("music-error").textContent = "";
     $("music-dialog").showModal();
@@ -1058,7 +1081,7 @@
     e.preventDefault();
     const m = parseMusic($("music-input").value);
     if (!m) {
-      $("music-error").textContent = "Не похоже на ссылку Яндекс Музыки. Лучше всего вставить «HTML-код» из меню «Поделиться».";
+      $("music-error").textContent = "Не похоже на ссылку YouTube. Откройте песню на YouTube, нажмите «Поделиться» → «Копировать ссылку» и вставьте сюда.";
       return;
     }
     musicAction(m, "Песня сохранена 🎵");
