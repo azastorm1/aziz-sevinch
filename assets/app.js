@@ -894,35 +894,15 @@
 
   /* ---------- music (Яндекс Музыка) ---------- */
 
-  const cleanTitle = (t) => String(t || "").replace(/\s+/g, " ").trim().slice(0, 120);
-  const htmlText = (s) => new DOMParser().parseFromString(s, "text/html").body.textContent;
-
-  // Название песни: из HTML-кода Яндекса («Слушайте <a>Трек</a> — <a>Исполнитель</a> на Яндекс Музыке»)
-  // или из текста, который стоит перед ссылкой.
-  function musicTitle(raw) {
-    const links = [...raw.matchAll(/<a\b[^>]*>([\s\S]*?)<\/a>/gi)].map((m) => cleanTitle(htmlText(m[1]))).filter(Boolean);
-    if (links.length) return cleanTitle(links.length > 1 ? `${links[0]} — ${links.slice(1).join(", ")}` : links[0]);
-    if (/<iframe/i.test(raw)) return "";
-    const before = raw.split(/https?:\/\//i)[0]
-      .replace(/слушайте|на яндекс[\s.]*музыке|яндекс[\s.]*музыка/gi, " ")
-      .replace(/[«»"“”:]+/g, " ");
-    const t = cleanTitle(before).replace(/^[\s—–-]+|[\s—–-]+$/g, "");
-    return t.length >= 2 ? t : "";
-  }
-
   // Принимает ссылку на трек, альбом или плейлист либо HTML-код плеера и возвращает адрес плеера.
   function parseMusic(input) {
     let s = String(input || "").trim();
     let height = 0;
-    const title = musicTitle(s);
     const src = /src\s*=\s*["']([^"']+)["']/i.exec(s);
     if (src) {
       const hm = /height\s*[:=]\s*["']?(\d+)/i.exec(s);
       if (hm) height = +hm[1];
       s = src[1].replace(/&amp;/g, "&");
-    } else {
-      const link = /https:\/\/music\.yandex\.[a-z.]+\/\S+/i.exec(s);
-      if (link) s = link[0];
     }
     let u;
     try { u = new URL(s); } catch { return null; }
@@ -942,9 +922,7 @@
     else if ((m = /^\/playlists\/([\w.-]+)/.exec(p))) out = `${base}#playlist/${m[1]}`;
     if (!out) return null;
     if (!height) height = kind === "track" ? 180 : 420;
-    const res = { src: out, height: Math.min(560, Math.max(100, height)) };
-    if (title) res.title = title;
-    return res;
+    return { src: out, height: Math.min(560, Math.max(100, height)) };
   }
 
   // Сохранённое значение снова проверяется: в плеер попадают только адреса Яндекс Музыки.
@@ -953,46 +931,14 @@
     try {
       const o = JSON.parse(json);
       const m = parseMusic(o.src);
-      if (!m) return null;
-      if (o.height) m.height = Math.min(560, Math.max(100, +o.height || m.height));
-      const t = typeof o.title === "string" ? cleanTitle(o.title) : "";
-      if (t) m.title = t; else delete m.title;
+      if (m && o.height) m.height = Math.min(560, Math.max(100, +o.height || m.height));
       return m;
     } catch { return null; }
   }
 
-  // Обычная страница песни в Яндекс Музыке: на телефоне она открывается в приложении.
-  function musicPage(src) {
-    let u;
-    try { u = new URL(src); } catch { return ""; }
-    const host = u.hostname;
-    const path = (u.hash ? u.hash.slice(1) : u.pathname.replace(/^\/iframe\/?/, "")).replace(/^\/+/, "");
-    let m;
-    if ((m = /^track\/(\d+)\/(\d+)/.exec(path))) return `https://${host}/album/${m[2]}/track/${m[1]}`;
-    if ((m = /^album\/(\d+)\/track\/(\d+)/.exec(path))) return `https://${host}/album/${m[1]}/track/${m[2]}`;
-    if ((m = /^track\/(\d+)/.exec(path))) return `https://${host}/track/${m[1]}`;
-    if ((m = /^album\/(\d+)/.exec(path))) return `https://${host}/album/${m[1]}`;
-    if ((m = /^playlist\/([^/]+)\/(\d+)/.exec(path))) return `https://${host}/users/${m[1]}/playlists/${m[2]}`;
-    if ((m = /^playlist\/([\w.-]+)/.exec(path))) return `https://${host}/playlists/${m[1]}`;
-    return `https://${host}/`;
-  }
-
-  // На телефоне встроенный плеер Яндекса часто просит капчу, поэтому там вместо него
-  // карточка песни, которая открывает её в приложении Яндекс Музыки.
-  const phone = matchMedia("(hover: none) and (pointer: coarse)");
-
   const musicFrame = (m) => h("iframe", {
     src: m.src, title: "Яндекс Музыка", allow: "autoplay; clipboard-write; encrypted-media", style: `height:${m.height}px`,
   });
-
-  const musicCard = (m) => h("div", { class: "song-card" },
-    h("span", { class: "song-disc" }, icon("note")),
-    h("span", { class: "song-text" },
-      h("b", {}, m.title || "Яндекс Музыка"),
-      m.title ? h("small", {}, "Яндекс Музыка") : null),
-    h("a", { class: "btn btn-primary btn-sm", href: musicPage(m.src), target: "_blank", rel: "noopener" }, "▶ Слушать"));
-
-  const musicView = (m) => (phone.matches ? musicCard(m) : musicFrame(m));
 
   let mainMusic = null;
   let mainSuspended = false;
@@ -1003,10 +949,7 @@
     $("music").hidden = !mainMusic && !me.couple;
     $("music-change").hidden = !me.couple;
     $("music-hint").hidden = !mainMusic;
-    $("music-hint").textContent = phone.matches
-      ? "Песня откроется в приложении Яндекс Музыки и будет играть, пока вы листаете фото."
-      : "Нажмите ▶ в плеере — музыка будет играть, пока вы листаете фото.";
-    if (mainMusic) { frame.append(musicView(mainMusic)); return; }
+    if (mainMusic) { frame.append(musicFrame(mainMusic)); return; }
     if (me.couple) {
       frame.append(h("div", { class: "music-empty" },
         h("p", {}, "Здесь будет играть наша песня"),
@@ -1046,7 +989,7 @@
       box.append(
         h("div", { class: "lbm-head" }, icon("note"), h("span", {}, "Песня этого фото"),
           me.couple ? h("button", { type: "button", class: "link", onclick: () => openMusicDialog("photo") }, "Сменить") : null),
-        musicView(m));
+        musicFrame(m));
     } else if (me.couple) {
       box.append(h("button", { type: "button", class: "btn btn-ghost btn-sm", onclick: () => openMusicDialog("photo") },
         icon("note"), "Добавить песню к фото"));
@@ -1062,33 +1005,18 @@
   }
 
   let musicTarget = "main";
-  let musicNow = null;      // песня, которую меняют (или null)
-  let musicPrefill = "";    // ссылка, подставленная в поле при открытии
-  let nameTouched = false;  // название вписали руками — не перезаписывать его
-
   function openMusicDialog(target) {
     musicTarget = target;
     const forPhoto = target === "photo";
-    musicNow = forPhoto ? storedMusic(photos[lb] && photos[lb].music) : mainMusic;
-    musicPrefill = musicNow ? musicPage(musicNow.src) : "";
-    nameTouched = false;
     $("music-title").textContent = forPhoto ? "Песня для этого фото" : "Наша песня";
     $("music-note").textContent = forPhoto
       ? "Её сможет включить каждый, кто откроет это фото."
       : "Она играет на всём сайте — у вас и у гостей.";
-    $("music-remove").hidden = !musicNow;
-    $("music-input").value = musicPrefill;
-    $("music-name").value = musicNow && musicNow.title || "";
+    $("music-remove").hidden = !(forPhoto ? photos[lb] && photos[lb].music : mainMusic);
+    $("music-input").value = "";
     $("music-error").textContent = "";
     $("music-dialog").showModal();
-    if (!phone.matches) $("music-input").focus();
-  }
-
-  // Когда вставляют HTML-код, название песни подставляется само.
-  function musicInputChanged() {
-    if (nameTouched) return;
-    const v = $("music-input").value;
-    $("music-name").value = v.trim() === musicPrefill ? (musicNow && musicNow.title || "") : musicTitle(v);
+    $("music-input").focus();
   }
 
   async function storeMusic(m) {
@@ -1128,14 +1056,11 @@
 
   function saveMusic(e) {
     e.preventDefault();
-    const raw = $("music-input").value.trim();
-    const m = musicNow && raw === musicPrefill ? { ...musicNow } : parseMusic(raw);
+    const m = parseMusic($("music-input").value);
     if (!m) {
       $("music-error").textContent = "Не похоже на ссылку Яндекс Музыки. Лучше всего вставить «HTML-код» из меню «Поделиться».";
       return;
     }
-    const title = cleanTitle($("music-name").value);
-    if (title) m.title = title; else delete m.title;
     musicAction(m, "Песня сохранена 🎵");
   }
 
@@ -1226,8 +1151,6 @@
     $("music-change").addEventListener("click", () => openMusicDialog("main"));
     $("music-change-2").addEventListener("click", () => openMusicDialog("main"));
     $("music-form").addEventListener("submit", saveMusic);
-    $("music-input").addEventListener("input", musicInputChanged);
-    $("music-name").addEventListener("input", () => { nameTouched = true; });
     $("music-cancel").addEventListener("click", () => $("music-dialog").close());
     $("music-remove").addEventListener("click", () => musicAction(null, "Песня убрана"));
     window.addEventListener("scroll", () => {
