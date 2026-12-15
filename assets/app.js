@@ -29,6 +29,7 @@
     comment: '<path d="M20.5 12a8.5 8.5 0 0 1-12.4 7.6L3.5 20.5l1-4.4A8.5 8.5 0 1 1 20.5 12z"/>',
     note: '<path d="M9 18V5l11-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="17" cy="16" r="3"/>',
     close: '<path d="M6 6l12 12M18 6L6 18"/>',
+    check: '<path d="M5 12.5l4.5 4.5L19 7.5"/>',
   };
   function icon(name) {
     const s = document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -419,7 +420,11 @@
     initTheme();
     initMusic();
     loadPhotos();
-    if (me.couple) loadPeople();
+    ytKey = "";
+    if (me.couple) {
+      loadPeople();
+      loadYtKey().catch((e) => console.error(e));
+    }
   }
 
   function renderTogether() {
@@ -1232,8 +1237,21 @@
     $("music-remove").hidden = !(forPhoto ? storedMusic(photos[lb] && photos[lb].music) : mainMusic);
     $("music-input").value = "";
     $("music-error").textContent = "";
+    $("ms-link").open = false;
+    $("ms-q").value = "";
+    $("ms-list").hidden = true;
+    $("ms-list").replaceChildren();
+    msPick(null);
+    msStatus("");
+    msMode(!ytKey);
     $("music-dialog").showModal();
-    $("music-input").focus();
+    if (ytKey) $("ms-q").focus();
+    else {
+      // ключ могли только что добавить на другом телефоне
+      loadYtKey().then(() => {
+        if (ytKey && $("music-dialog").open && !$("ms-key").value) msMode(false);
+      }).catch((e) => console.error(e));
+    }
   }
 
   async function storeMusic(m) {
@@ -1273,12 +1291,225 @@
 
   function saveMusic(e) {
     e.preventDefault();
-    const m = parseMusic($("music-input").value);
-    if (!m) {
+    const raw = $("music-input").value.trim();
+    if (raw) {
+      const m = parseMusic(raw);
+      if (m) return musicAction(m, "Песня сохранена 🎵");
+      $("ms-link").open = true;
       $("music-error").textContent = "Не похоже на ссылку YouTube. Откройте песню на YouTube, нажмите «Поделиться» → «Копировать ссылку» и вставьте сюда.";
       return;
     }
-    musicAction(m, "Песня сохранена 🎵");
+    if (msPicked) return musicAction(msPicked, "Песня сохранена 🎵");
+    // Enter в поле поиска, если браузер всё же отправил форму
+    if (ytKey && $("ms-q").value.trim() && $("ms-list").hidden) return msSearch();
+    if (!ytKey) $("ms-link").open = true;
+    $("music-error").textContent = !ytKey
+      ? "Вставьте ссылку на песню — или добавьте ключ, чтобы искать прямо здесь."
+      : $("ms-list").hidden
+        ? "Напишите название песни и нажмите поиск."
+        : "Нажмите на песню в списке, а потом «Сохранить».";
+  }
+
+  /* ---------- music search (YouTube) ---------- */
+
+  // Искать песни прямо на сайте можно только через официальный поиск YouTube (YouTube Data API),
+  // а ему нужен бесплатный ключ Google. Азиз или Севинч вставляют ключ один раз, он хранится
+  // в settings под ключом "youtube_key". Прочитать его может любой вошедший, поэтому в Google
+  // ключ ограничивают этим сайтом и одним YouTube Data API. У ключа дневной лимит — около
+  // 100 поисков, поэтому ищем только по Enter или кнопке, а повторный запрос берём из памяти.
+  const YT_DATA = "https://www.googleapis.com/youtube/v3/";
+  const YT_KEY = /^[\w.-]{30,100}$/;
+  const MS_HINT = "Нашлось на YouTube. Выберите песню и нажмите «Сохранить».";
+  let ytKey = "";
+  let msPicked = null;
+  let msToken = 0;
+  const msCache = new Map();
+
+  // YouTube отдаёт названия с HTML-кодами (&amp;, &#39;) — расшифровываем и вставляем только как текст.
+  const ENTITIES = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: "\u00a0" };
+  const unescapeHtml = (s) => String(s || "").replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (all, e) => {
+    if (e[0] !== "#") return ENTITIES[e.toLowerCase()] || all;
+    const n = /^#x/i.test(e) ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10);
+    return n > 0 && n <= 0x10ffff ? String.fromCodePoint(n) : all;
+  });
+
+  // "PT3M45S" → "3:45"
+  function isoDuration(s) {
+    const m = /^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$/.exec(s || "");
+    if (!m) return "";
+    const t = (+m[1] || 0) * 86400 + (+m[2] || 0) * 3600 + (+m[3] || 0) * 60 + (+m[4] || 0);
+    if (!t) return "";
+    const hh = Math.floor(t / 3600), mm = Math.floor((t % 3600) / 60), ss = String(t % 60).padStart(2, "0");
+    return hh ? `${hh}:${String(mm).padStart(2, "0")}:${ss}` : `${mm}:${ss}`;
+  }
+
+  async function ytData(path, params, key = ytKey) {
+    let res;
+    try {
+      res = await fetch(`${YT_DATA}${path}?${new URLSearchParams({ ...params, key })}`);
+    } catch {
+      throw Object.assign(new Error("network"), { network: true });
+    }
+    const body = await res.json().catch(() => null);
+    if (res.ok && body) return body;
+    const e = (body && body.error) || {};
+    const reasons = [e.status, ...(e.errors || []).flatMap((x) => [x.reason, x.domain]), ...(e.details || []).map((x) => x.reason)]
+      .filter(Boolean).map((x) => String(x).toLowerCase());
+    throw Object.assign(new Error(e.message || `HTTP ${res.status}`), { status: res.status, reasons });
+  }
+
+  // Ошибка Google → понятный текст. key: дело в ключе — показываем поле для нового.
+  function ytProblem(err) {
+    const has = (...xs) => xs.some((x) => (err.reasons || []).includes(x.toLowerCase()));
+    if (err.network) return { text: "Нет связи с YouTube. Проверьте интернет и попробуйте ещё раз." };
+    if (has("quotaExceeded", "dailyLimitExceeded", "rateLimitExceeded", "RATE_LIMIT_EXCEEDED", "youtube.quota"))
+      return { quota: true, text: "На сегодня поиск закончился: у YouTube дневной лимит. Завтра снова заработает, а пока можно вставить ссылку." };
+    if (has("API_KEY_INVALID", "keyInvalid", "API_KEY_EXPIRED"))
+      return { key: true, text: "Ключ не подошёл. Проверьте, что скопировали его целиком." };
+    if (has("SERVICE_DISABLED", "accessNotConfigured"))
+      return { key: true, text: "В Google Cloud не включён YouTube Data API v3. Включите его и через пару минут попробуйте снова." };
+    if (has("API_KEY_HTTP_REFERRER_BLOCKED"))
+      return { key: true, text: `Ключ не разрешён для этого сайта. В его настройках добавьте ${location.origin}/*` };
+    if (has("API_KEY_SERVICE_BLOCKED"))
+      return { key: true, text: "В ограничениях ключа не выбран YouTube Data API v3." };
+    if ([400, 401, 403].includes(err.status))
+      return { key: true, text: "YouTube не принял ключ. Проверьте его в Google Cloud." };
+    return { text: "Не получилось найти. Попробуйте ещё раз." };
+  }
+
+  async function loadYtKey() {
+    const { data, error } = await sb.from("settings").select("value").eq("key", "youtube_key").maybeSingle();
+    if (error) throw error;
+    const k = String((data && data.value) || "").trim();
+    ytKey = YT_KEY.test(k) ? k : "";
+  }
+
+  // Поиск виден, когда есть ключ. setup: показать поле для ключа — если ключа нет
+  // или Google его не принял (тогда можно поправить ключ в Google и искать снова).
+  function msMode(setup) {
+    $("ms-bar").hidden = !ytKey;
+    $("ms-setup").hidden = !setup;
+    $("ms-setup-text").textContent = ytKey
+      ? "Поправьте ключ в Google Cloud и нажмите поиск ещё раз — или вставьте сюда новый ключ."
+      : "Чтобы искать песни прямо здесь, YouTube просит один раз добавить бесплатный ключ Google. Это займёт минут пять, и дальше поиск работает у вас обоих.";
+    if (setup) $("ms-list").hidden = true;
+  }
+
+  function msStatus(text, bad) {
+    $("ms-msg").textContent = text || "";
+    $("ms-msg").hidden = !text;
+    $("ms-msg").classList.toggle("bad", !!bad);
+  }
+
+  function msPick(btn) {
+    for (const b of $("ms-list").querySelectorAll(".ms-item")) b.setAttribute("aria-pressed", String(b === btn));
+    msPicked = btn ? { v: btn.dataset.v } : null;
+    if (btn) {
+      $("music-input").value = "";
+      $("music-error").textContent = "";
+    }
+  }
+
+  function msRender(items) {
+    $("ms-list").replaceChildren(...items.map((it) => h("li", null,
+      h("button", { type: "button", class: "ms-item", "aria-pressed": "false", "data-v": it.v, onclick: (e) => msPick(e.currentTarget) },
+        h("span", { class: "ms-thumb" },
+          h("img", { src: `https://i.ytimg.com/vi/${it.v}/mqdefault.jpg`, alt: "", loading: "lazy", decoding: "async", onerror: (e) => { e.target.hidden = true; } }),
+          it.dur ? h("span", { class: "ms-dur" }, it.dur) : null),
+        h("span", { class: "ms-text" }, h("span", { class: "ms-t" }, it.title), h("span", { class: "ms-c" }, it.channel)),
+        h("span", { class: "ms-check" }, icon("check"))))));
+    $("ms-list").hidden = !items.length;
+    $("ms-list").scrollTop = 0;
+  }
+
+  async function msSearch() {
+    const q = $("ms-q").value.trim().replace(/\s+/g, " ");
+    if (!q) { $("ms-q").focus(); return; }
+    if (!ytKey) { msMode(true); return; }
+    const token = ++msToken;
+    msPick(null);
+    $("music-error").textContent = "";
+    let items = msCache.get(q.toLowerCase());
+    if (!items) {
+      msStatus("Ищу на YouTube…");
+      $("ms-go").disabled = true;
+      try {
+        const res = await ytData("search", { part: "snippet", type: "video", videoEmbeddable: "true", maxResults: "12", q });
+        items = (res.items || [])
+          .filter((it) => it && it.id && isVideoId(it.id.videoId) && it.snippet && !["live", "upcoming"].includes(it.snippet.liveBroadcastContent))
+          .map((it) => ({
+            v: it.id.videoId,
+            title: unescapeHtml(it.snippet.title),
+            channel: unescapeHtml(it.snippet.channelTitle).replace(/ - Topic$/, ""),
+            dur: "",
+          }));
+        if (items.length) {
+          try { // длительность — отдельный дешёвый запрос; без неё тоже можно
+            const d = await ytData("videos", { part: "contentDetails", id: items.map((it) => it.v).join(",") });
+            const dur = new Map((d.items || []).map((x) => [x.id, isoDuration(x.contentDetails && x.contentDetails.duration)]));
+            for (const it of items) it.dur = dur.get(it.v) || "";
+          } catch (err) { console.warn(err); }
+        }
+        msCache.set(q.toLowerCase(), items);
+      } catch (err) {
+        console.error(err);
+        if (token !== msToken) return;
+        const p = ytProblem(err);
+        $("ms-list").hidden = true;
+        if (p.key) msMode(true);
+        msStatus(p.text, true);
+        return;
+      } finally {
+        if (token === msToken) $("ms-go").disabled = false;
+      }
+      if (token !== msToken) return;
+    }
+    msMode(false);
+    msRender(items);
+    msStatus(items.length ? MS_HINT : "Ничего не нашлось. Попробуйте написать по-другому.");
+    // на телефоне убираем клавиатуру, чтобы был виден список
+    if (items.length && matchMedia("(pointer: coarse)").matches) $("ms-q").blur();
+  }
+
+  async function msSaveKey() {
+    const k = $("ms-key").value.trim();
+    if (!YT_KEY.test(k)) {
+      msStatus("Это не похоже на ключ. Скопируйте его целиком из Google Cloud.", true);
+      $("ms-key").focus();
+      return;
+    }
+    $("ms-key-save").disabled = true;
+    msStatus("Проверяю ключ…");
+    try {
+      try {
+        await ytData("videos", { part: "id", id: "dQw4w9WgXcQ" }, k); // проверка стоит 1 единицу лимита
+      } catch (err) {
+        const p = ytProblem(err);
+        if (!p.quota) { // лимит на сегодня кончился — но ключ рабочий
+          console.error(err);
+          msStatus(p.text, true);
+          return;
+        }
+      }
+      try {
+        check(await sb.from("settings").upsert({ key: "youtube_key", value: k, updated_at: new Date().toISOString() }));
+      } catch (err) {
+        console.error(err);
+        msStatus("Ключ рабочий, но сохранить его не получилось. Попробуйте ещё раз.", true);
+        return;
+      }
+    } finally {
+      $("ms-key-save").disabled = false;
+    }
+    ytKey = k;
+    msCache.clear();
+    $("ms-key").value = "";
+    msMode(false);
+    if ($("ms-q").value.trim()) msSearch();
+    else {
+      msStatus("Готово! Теперь напишите название песни или исполнителя.");
+      $("ms-q").focus();
+    }
   }
 
   /* ---------- theme: colours and wallpaper ---------- */
@@ -1750,6 +1981,13 @@
     $("music-form").addEventListener("submit", saveMusic);
     $("music-cancel").addEventListener("click", () => $("music-dialog").close());
     $("music-remove").addEventListener("click", () => musicAction(null, "Песня убрана"));
+    const onEnter = (fn) => (e) => { if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); fn(); } };
+    $("ms-go").addEventListener("click", msSearch);
+    $("ms-q").addEventListener("keydown", onEnter(msSearch));
+    $("ms-key").addEventListener("keydown", onEnter(msSaveKey));
+    $("ms-key-save").addEventListener("click", msSaveKey);
+    $("music-input").addEventListener("input", () => { if (msPicked && $("music-input").value.trim()) msPick(null); });
+    $("ms-site").textContent = `${location.origin}/*`;
     window.addEventListener("scroll", () => {
       if ($("music").classList.contains("open") && Math.abs(window.scrollY - musicY) > 240) setMusicOpen(false);
     }, { passive: true });

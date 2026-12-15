@@ -11,7 +11,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,500;0,600;1,500;1,600&family=Manrope:wght@400;500;600;700&display=swap">
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Great+Vibes&amp;text=by%20356%20and%20sponsored%20by%20normdgtl&amp;display=swap">
-  <link rel="stylesheet" href="assets/style.css?v=7">
+  <link rel="stylesheet" href="assets/style.css?v=8">
   <script>
     // Оформление, выбранное Азизом и Севинч, применяется сразу, без мигания старых цветов.
     try {
@@ -169,16 +169,50 @@
     </button>
   </aside>
 
-  <dialog id="music-dialog" class="dialog">
+  <dialog id="music-dialog" class="dialog music-dialog">
     <form method="dialog" id="music-form">
       <h2 id="music-title">Наша песня</h2>
       <p class="dialog-note" id="music-note"></p>
-      <ol class="dialog-steps">
-        <li>Найдите песню на YouTube или в YouTube Music.</li>
-        <li>Нажмите «Поделиться» → «Копировать ссылку».</li>
-        <li>Вставьте ссылку сюда.</li>
-      </ol>
-      <textarea id="music-input" rows="3" placeholder="https://youtu.be/…" aria-label="Ссылка на песню в YouTube"></textarea>
+
+      <!-- Поиск песен на YouTube прямо здесь -->
+      <div class="ms-bar" id="ms-bar" role="search">
+        <input type="search" id="ms-q" placeholder="Песня или исполнитель" aria-label="Найти песню на YouTube"
+          enterkeyhint="search" autocomplete="off" maxlength="120">
+        <button type="button" class="ms-go" id="ms-go" aria-label="Найти">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4.2-4.2"/></svg>
+        </button>
+      </div>
+      <p class="ms-msg" id="ms-msg" role="status" hidden></p>
+      <ul class="ms-list" id="ms-list" aria-label="Найденные песни" hidden></ul>
+
+      <div class="ms-setup" id="ms-setup" hidden>
+        <p id="ms-setup-text">Чтобы искать песни прямо здесь, YouTube просит один раз добавить бесплатный ключ Google. Это займёт минут пять, и дальше поиск работает у вас обоих.</p>
+        <details class="ms-how">
+          <summary>Как получить ключ</summary>
+          <ol>
+            <li>Откройте <a href="https://console.cloud.google.com/apis/library/youtube.googleapis.com" target="_blank" rel="noopener">YouTube Data API v3</a> и войдите в свой Google-аккаунт. Если попросит — создайте проект (название любое).</li>
+            <li>Нажмите «Включить».</li>
+            <li>Откройте <a href="https://console.cloud.google.com/apis/credentials" target="_blank" rel="noopener">Учётные данные</a> → «Создать учётные данные» → «Ключ API».</li>
+            <li>Ограничьте ключ: в «Ограничениях для приложений» выберите «Веб-сайты» и добавьте <span class="ms-site" id="ms-site"></span>, а в «Ограничениях API» — YouTube Data API v3. Сохраните.</li>
+            <li>Скопируйте ключ и вставьте ниже.</li>
+          </ol>
+        </details>
+        <div class="ms-bar">
+          <input type="text" id="ms-key" placeholder="Вставьте ключ (AIza…)" aria-label="Ключ YouTube"
+            autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="200">
+          <button type="button" class="btn btn-primary btn-sm" id="ms-key-save">Добавить</button>
+        </div>
+      </div>
+
+      <details class="ms-link" id="ms-link">
+        <summary>Или вставьте ссылку</summary>
+        <ol class="dialog-steps">
+          <li>Найдите песню на YouTube или в YouTube Music.</li>
+          <li>Нажмите «Поделиться» → «Копировать ссылку».</li>
+          <li>Вставьте ссылку сюда.</li>
+        </ol>
+        <textarea id="music-input" rows="2" placeholder="https://youtu.be/…" aria-label="Ссылка на песню в YouTube"></textarea>
+      </details>
       <p class="dialog-error" id="music-error" role="alert"></p>
       <div class="dialog-actions">
         <button type="button" class="btn btn-ghost btn-sm danger" id="music-remove" hidden>Убрать песню</button>
@@ -236,6 +270,6 @@
 
   <script src="assets/config.js?v=2"></script>
   <script src="assets/vendor/supabase.js?v=2.120.0"></script>
-  <script src="assets/app.js?v=6"></script>
+  <script src="assets/app.js?v=7"></script>
 </body>
 </html>
